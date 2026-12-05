@@ -121,9 +121,11 @@ def test_share_api_hides_password_and_mounts_through_the_fake(client, backend):
     ]
 
 
-def test_mount_api_reports_a_mount_folder_that_cannot_be_created(client, backend, monkeypatch):
+def test_mount_api_reports_a_mount_folder_that_cannot_be_created(
+    non_raising_client, backend, monkeypatch
+):
     mount_point = str(backend.tmp_path / "mnt" / "blocked")
-    share = _post(client, backend, mount_point=mount_point).json()
+    share = _post(non_raising_client, backend, mount_point=mount_point).json()
     real_makedirs = os.makedirs
 
     def fail_for_mount_point(path, *args, **kwargs):
@@ -133,7 +135,7 @@ def test_mount_api_reports_a_mount_folder_that_cannot_be_created(client, backend
 
     monkeypatch.setattr(backend.share_manager.os, "makedirs", fail_for_mount_point)
 
-    response = client.post(f"/api/shares/{share['id']}/mount")
+    response = non_raising_client.post(f"/api/shares/{share['id']}/mount")
 
     assert response.status_code == 200
     assert response.json()["mounted"] is False
@@ -141,10 +143,12 @@ def test_mount_api_reports_a_mount_folder_that_cannot_be_created(client, backend
     assert backend.subprocess.calls_to("mount") == []
 
 
-def test_mount_api_cleans_up_the_smb_credentials_file_when_writing_it_fails(client, backend, monkeypatch):
+def test_mount_api_cleans_up_the_smb_credentials_file_when_writing_it_fails(
+    non_raising_client, backend, monkeypatch
+):
     mount_point = str(backend.tmp_path / "mnt" / "smb")
     share = _post(
-        client, backend, type="smb", remote="//nas.example.invalid/media",
+        non_raising_client, backend, type="smb", remote="//nas.example.invalid/media",
         username="alice", password="***", mount_point=mount_point,
     ).json()
     real_chmod = os.chmod
@@ -156,7 +160,7 @@ def test_mount_api_cleans_up_the_smb_credentials_file_when_writing_it_fails(clie
 
     monkeypatch.setattr(backend.share_manager.os, "chmod", fail_for_credentials_file)
 
-    response = client.post(f"/api/shares/{share['id']}/mount")
+    response = non_raising_client.post(f"/api/shares/{share['id']}/mount")
 
     assert response.status_code == 200
     assert response.json()["mounted"] is False
