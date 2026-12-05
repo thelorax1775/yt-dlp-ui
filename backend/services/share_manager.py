@@ -64,12 +64,20 @@ def _write_credentials(share: ShareModel) -> str:
     os.makedirs(_CREDS_DIR, exist_ok=True)
     os.chmod(_CREDS_DIR, stat.S_IRWXU)
     fd, path = tempfile.mkstemp(prefix=f"share-{share.id}-", dir=_CREDS_DIR)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(f"username={share.username or ''}\n")
-        fh.write(f"password={share.password or ''}\n")
-        if share.domain:
-            fh.write(f"domain={share.domain}\n")
-    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"username={share.username or ''}\n")
+            fh.write(f"password={share.password or ''}\n")
+            if share.domain:
+                fh.write(f"domain={share.domain}\n")
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        # Never leave a half-written credentials file behind.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -83,9 +91,18 @@ def _check_share(share: ShareModel) -> None:
     share_guard.validate_options(share.options)
 
 
+class MountFolderError(OSError):
+    """Raised when the mount folder cannot be created."""
+
+
 def _build_mount_args(share: ShareModel) -> list[str]:
     _check_share(share)
-    os.makedirs(share.mount_point, exist_ok=True)
+    try:
+        os.makedirs(share.mount_point, exist_ok=True)
+    except OSError as exc:
+        raise MountFolderError(
+            exc.errno, exc.strerror or str(exc), exc.filename
+        ) from exc
     extra = (share.options or "").strip()
 
     if share.type == "smb":
@@ -121,6 +138,19 @@ async def mount_share(share: ShareModel) -> tuple[bool, str]:
             args = _build_mount_args(share)
         except share_guard.ShareError as exc:
             return False, f"Refusing to mount: {exc}"
+        except MountFolderError as exc:
+            reason = exc.strerror or str(exc)
+            logger.warning(
+                "cannot create mount folder %s for share %s: %s",
+                share.mount_point, share.id, reason,
+            )
+            return False, f"Cannot create mount folder {share.mount_point}: {reason}"
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            logger.warning(
+                "cannot prepare mount for share %s: %s", share.id, reason
+            )
+            return False, f"Cannot prepare mount for {share.mount_point}: {reason}"
         for opt in args[-1].split(","):
             if opt.startswith("credentials="):
                 creds = opt.split("=", 1)[1]
