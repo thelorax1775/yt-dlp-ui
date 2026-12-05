@@ -121,6 +121,50 @@ def test_share_api_hides_password_and_mounts_through_the_fake(client, backend):
     ]
 
 
+def test_mount_api_reports_a_mount_folder_that_cannot_be_created(client, backend, monkeypatch):
+    mount_point = str(backend.tmp_path / "mnt" / "blocked")
+    share = _post(client, backend, mount_point=mount_point).json()
+    real_makedirs = os.makedirs
+
+    def fail_for_mount_point(path, *args, **kwargs):
+        if str(path) == mount_point:
+            raise PermissionError(13, "Permission denied", path)
+        return real_makedirs(path, *args, **kwargs)
+
+    monkeypatch.setattr(backend.share_manager.os, "makedirs", fail_for_mount_point)
+
+    response = client.post(f"/api/shares/{share['id']}/mount")
+
+    assert response.status_code == 200
+    assert response.json()["mounted"] is False
+    assert mount_point in response.json()["message"]
+    assert backend.subprocess.calls_to("mount") == []
+
+
+def test_mount_api_cleans_up_the_smb_credentials_file_when_writing_it_fails(client, backend, monkeypatch):
+    mount_point = str(backend.tmp_path / "mnt" / "smb")
+    share = _post(
+        client, backend, type="smb", remote="//nas.example.invalid/media",
+        username="alice", password="***", mount_point=mount_point,
+    ).json()
+    real_chmod = os.chmod
+
+    def fail_for_credentials_file(path, mode):
+        if str(path).startswith(str(backend.creds_dir)) and str(path) != str(backend.creds_dir):
+            raise PermissionError(13, "Permission denied", path)
+        return real_chmod(path, mode)
+
+    monkeypatch.setattr(backend.share_manager.os, "chmod", fail_for_credentials_file)
+
+    response = client.post(f"/api/shares/{share['id']}/mount")
+
+    assert response.status_code == 200
+    assert response.json()["mounted"] is False
+    assert mount_point in response.json()["message"]
+    assert not backend.creds_dir.exists() or list(backend.creds_dir.iterdir()) == []
+    assert backend.subprocess.calls_to("mount") == []
+
+
 def test_share_api_reports_mount_failure(client, backend):
     backend.subprocess.mount_returncode = 32
     backend.subprocess.mount_output = b"mount.nfs: access denied by server\n"
