@@ -66,9 +66,12 @@ class MetadataResponse(BaseModel):
     resolutions: list[ResolutionOption] = []
 
 
+AUDIO_FORMATS = ("mp3", "m4a", "opus", "flac", "wav", "aac", "vorbis", "best")
+
+
 class DownloadRequest(BaseModel):
-    url: str
-    format_id: Optional[str] = None
+    url: str = Field(max_length=2048)
+    format_id: Optional[str] = Field(None, max_length=128)
 
     @field_validator("url")
     @classmethod
@@ -130,6 +133,19 @@ class SettingsUpdate(BaseModel):
     # omitted = unchanged, "" = clear, non-empty = replace
     cookies_content: Optional[str] = None
     cookies_file_path: Optional[str] = None
+
+    @field_validator("audio_format")
+    @classmethod
+    def validate_audio_format(cls, v: Optional[str]) -> Optional[str]:
+        # None means "not sent"; an omitted field keeps the stored value.
+        if v is None:
+            return v
+        value = v.strip().lower()
+        if value not in AUDIO_FORMATS:
+            raise ValueError(
+                "audio_format must be one of: " + ", ".join(AUDIO_FORMATS)
+            )
+        return value
 
 
 class ShareBase(BaseModel):

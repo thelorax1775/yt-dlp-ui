@@ -268,7 +268,7 @@ which accepts any subset of these fields):
 | ------- | ------- | ------- |
 | `download_folder` | `/downloads` | Where downloads are saved, and the folder the Files page manages. Checked, see [Security](#security). |
 | `audio_download_folder` | unset | Separate folder for audio-only downloads (format "best audio"), e.g. a mounted music share. Unset or empty: audio goes to `download_folder` like everything else. Sending `""` clears it. The folder is created on first use. Checked like `download_folder`. |
-| `audio_format` | `mp3` | Format audio-only downloads are converted to. |
+| `audio_format` | `mp3` | Format audio-only downloads are converted to. One of `mp3`, `m4a`, `opus`, `flac`, `wav`, `aac`, `vorbis`, `best` (case-insensitive, stored lowercase). |
 | `concurrent_downloads` | `2` | Parallel downloads, 1–10 (applies after a backend restart). |
 | `ytdlp_path` | `yt-dlp` | yt-dlp program: `yt-dlp`, or an absolute path to an executable whose name starts with `yt-dlp`. |
 | `ffmpeg_path` | `ffmpeg` | ffmpeg location, passed to yt-dlp as `--ffmpeg-location` when changed. |
