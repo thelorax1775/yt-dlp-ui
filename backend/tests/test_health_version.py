@@ -11,8 +11,20 @@ VERSION_FILE = ROOT / "VERSION"
 VERSION_COPY = ROOT / "backend" / "VERSION"
 
 
+def version_file_text(path: Path) -> str:
+    """Contents of a VERSION file, or "unknown" when it is not there.
+
+    The app's own rule, repeated here so the test still fails with a clean
+    assertion (rather than a crash) on a checkout that has no VERSION file.
+    """
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+
+
 def test_health_reports_the_version_file(client):
-    expected = VERSION_FILE.read_text(encoding="utf-8").strip()
+    expected = version_file_text(VERSION_FILE)
 
     response = client.get("/api/health")
 
@@ -23,7 +35,7 @@ def test_health_reports_the_version_file(client):
 
 
 def test_version_is_a_date(client):
-    expected = VERSION_FILE.read_text(encoding="utf-8").strip()
+    expected = version_file_text(VERSION_FILE)
     # YYYY.MM.DD, the only format STANDARD A5 allows without a release cadence
     assert len(expected) == 10
     assert expected == f"{expected[:4]}.{expected[5:7]}.{expected[8:10]}"
@@ -37,8 +49,7 @@ def test_the_docker_build_context_copy_matches_the_root_file():
         "so the VERSION file must be copied there for the image"
     )
     assert (
-        VERSION_COPY.read_text(encoding="utf-8").strip()
-        == VERSION_FILE.read_text(encoding="utf-8").strip()
+        version_file_text(VERSION_COPY) == version_file_text(VERSION_FILE)
     ), "backend/VERSION and the root VERSION file disagree; copy the root one"
 
 

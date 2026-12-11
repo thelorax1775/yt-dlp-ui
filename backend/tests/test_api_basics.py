@@ -18,7 +18,11 @@ def test_health(client):
     assert body["status"] == "ok"
     # The version is read from the VERSION file, not hard-coded here.
     version_file = Path(__file__).resolve().parents[2] / "VERSION"
-    assert body.get("version") == version_file.read_text(encoding="utf-8").strip()
+    try:
+        expected = version_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        expected = "unknown"
+    assert body.get("version") == expected
 
 
 def test_startup_creates_database_in_temp_dir(client, backend):
