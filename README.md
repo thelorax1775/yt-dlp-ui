@@ -484,6 +484,23 @@ Enable it with environment variables on the backend:
 - **systemd:** set `UPDATE_MODE=systemd` and the variables above in
   `ytdlp-backend.service`, and allow the service user to run
   `systemctl restart ytdlp-backend ytdlp-frontend` (a polkit rule: the updater runs `systemctl` without `sudo`, so a sudoers rule does not help; the units are named as in [Deployment](#option-b--bare-metal-systemd--nginx)).
+  The rollback verifier also needs the service user to start transient units
+  (`systemd-run`, units named `ytdlp-update-verifier-*`), which is the polkit action
+  `org.freedesktop.systemd1.manage-units` as well. Without it the verifier does not
+  start (see "Remaining limit" below). Example `/etc/polkit-1/rules.d/50-ytdlp-update.rules`
+  (replace `ytdlp` with the service user):
+
+  ```js
+  polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "ytdlp") {
+      var unit = action.lookup("unit") || "";
+      if (/^ytdlp-(backend|frontend)\.service$/.test(unit) ||
+          /^ytdlp-update-verifier-.*\.service$/.test(unit)) {
+        return polkit.Result.YES;
+      }
+    }
+  });
+  ```
   Run the update commands as the user that owns the checkout.
 
 ### Update contract (for the homelab update engine)
@@ -530,14 +547,15 @@ container's `APP_VERSION`, must be the target). If the new build never gets
 healthy it restores the data from the tar backup, checks out the old commit,
 rebuilds, restarts, probes again and records `rolled_back` (or
 `rollback_failed`) in `update-state.json` and `update-history.jsonl`. When the
-new build does start, whichever of the two finishes first wins; a lock file
-keeps them from rolling back twice. If the old build never stopped (the swap
+new build does start, whichever of the two gets there first wins. Both claim the same
+`update-rollback-<id>.lock` (created exclusively) and re-read `update-state.json`
+before rolling back or finishing; the other one stands down and touches nothing. If the old build never stopped (the swap
 did not take) the verifier stands down. Docker mode needs the backend container
 name (`UPDATE_BACKEND_CONTAINER`, default `ytdlp-backend`) and reaches it at
 `http://backend:8000` (override with `UPDATE_VERIFIER_HEALTH_URL`).
 
-**Remaining limit.** If the verifier itself cannot be started (the history shows
-`verifier failed`) a build that never starts is not rolled back: after about
+**Remaining limit: when the verifier is off.** If the verifier itself cannot be started (the history shows
+`verifier failed`, and `GET /api/update/status` shows `verifier: {"on": false}` while an update is in progress; the usual cause in systemd mode is the missing polkit rule above) a build that never starts is not rolled back: after about
 `2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` with the steps
 to restore by hand and the backup path, as it does when the verifier dies
 too (a rollback in progress gets one more hour before that). The same happens

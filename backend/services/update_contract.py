@@ -296,6 +296,8 @@ async def status(refresh: bool = False) -> dict:
         backup={"kind": "tar", "location": str(backup.backup_dir()), "last_ok": backup.last_ok()},
         health_url=HEALTH_PATH,
         last_result=st["last_result"],
+        # during an update: is the rollback safety net that outlives the swap on?
+        verifier=({"on": bool(st["current"].get("verifier")), "unit": st["current"].get("verifier")} if st["current"] else None),
     )
     if info["state"] == "unreachable":
         out["check_error"] = info["message"]
@@ -418,7 +420,52 @@ def _STALE_MSG(ctx: dict) -> str:
     )
 
 
+def _disk_current(ctx: dict) -> dict | None:
+    """This update's record as the state file has it now (another process may have moved it)."""
+    try:
+        cur = json.loads(_paths()[0].read_text()).get("current")
+    except (OSError, ValueError):
+        return None
+    return cur if isinstance(cur, dict) and cur.get("id") == ctx["id"] else None
+
+
+def _lock_path(ctx: dict) -> Path:
+    return _paths()[0].parent / f"update-rollback-{ctx['id']}.lock"
+
+
+def _claim_rollback(ctx: dict) -> bool:
+    """Take the lock the update verifier uses, so only one process rolls this update back."""
+    cur = _disk_current(ctx)
+    if cur is None or cur.get("phase") in ("rolling_back", "rollback_swapped"):
+        return False
+    try:
+        os.close(os.open(_lock_path(ctx), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return False
+    except OSError:
+        return True  # cannot lock (read-only dir?): behave as before rather than never roll back
+    return True
+
+
+def _stand_down(ctx: dict, what: str) -> None:
+    """The verifier owns this update now: adopt its state and touch nothing."""
+    global _state
+    _state = None
+    st = _load()
+    st["state"] = "rolling_back" if st["current"] else "idle"
+    job = updater._job
+    if job is not None and not st["current"]:
+        res = st["last_result"] or {}
+        good = res.get("outcome") == "ok"
+        job["status"] = "succeeded" if good else "failed"
+        job["error"] = None if good else (res.get("outcome") or "failed")
+    logger.info("update %s: %s; the verifier has it", ctx["id"], what)
+
+
 def _finish(ctx: dict, outcome: str, detail: str = "", plan: list[str] | None = None) -> None:
+    if not ctx.get("dry_run") and _disk_current(ctx) is None and _paths()[0].exists():
+        _stand_down(ctx, "already finished elsewhere")
+        return
     st = _load()
     result = {"id": ctx["id"], "outcome": outcome, "from": ctx["from"], "to": ctx["to"], "finished_at": _stamp()}
     if plan is not None:
@@ -694,6 +741,9 @@ async def _verify(ctx: dict) -> None:
 
 async def _rollback(ctx: dict, why: str, restore_data: bool) -> None:
     m, d = updater.mode(), updater.app_dir()
+    if not _claim_rollback(ctx):
+        _stand_down(ctx, "another process is rolling back")
+        return
     st = _load()
     st["state"] = "rolling_back"
     _set_phase(ctx, "rolling_back")
@@ -713,11 +763,26 @@ async def _rollback(ctx: dict, why: str, restore_data: bool) -> None:
     except (backup.BackupError, updater.StepFailed) as e:
         history_add(ctx, "rollback", "failed", str(e))
         _finish(ctx, "rollback_failed", f"{why}; rollback failed: {e}")
+        _release_lock(ctx)
         return
     await _verify_rollback(ctx, why)
 
 
+def _release_lock(ctx: dict) -> None:
+    try:
+        _lock_path(ctx).unlink()
+    except OSError:
+        pass
+
+
 async def _verify_rollback(ctx: dict, why: str) -> None:
+    try:
+        await _verify_rollback_inner(ctx, why)
+    finally:
+        _release_lock(ctx)
+
+
+async def _verify_rollback_inner(ctx: dict, why: str) -> None:
     if await health_pass(_expected(ctx, "from")):
         history_add(ctx, "rollback", "ok", "previous version is healthy again")
         _finish(ctx, "rolled_back", why)

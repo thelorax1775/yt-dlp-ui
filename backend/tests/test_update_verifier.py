@@ -163,3 +163,85 @@ def test_docker_verifier_is_a_helper_container_from_the_old_image(client, env, m
     spec = json.loads(next(env.data_dir.glob("update-verifier-*.json")).read_text())
     assert spec["identify_argv"][:2] == ["docker", "inspect"] and ADMIN not in json.dumps(spec)
     assert "UPDATE_ADMIN_TOKEN" in spec["pass_env"]
+
+
+def _app_fails_health(monkeypatch, runner_cmds):
+    from services import update_contract as c
+
+    async def no(expected):
+        return False
+
+    async def run(argv, cwd, extra_env=None):
+        runner_cmds.append(" ".join(argv))
+        return ""
+
+    monkeypatch.setattr(c, "health_pass", no)
+    monkeypatch.setattr("services.updater._run", run)
+
+
+def test_app_stands_down_when_the_verifier_holds_the_rollback_lock(env, monkeypatch):
+    from services import update_contract as c
+
+    V, spec, ctx = arm(monkeypatch, env, World(env.data_dir))
+    V.Files(spec).claim_rollback()  # the verifier got there first
+    cmds: list[str] = []
+    _app_fails_health(monkeypatch, cmds)
+    c._state = None
+    asyncio.run(c._verify(ctx))
+    assert cmds == []
+    assert (env.data_dir / "notes.txt").read_text() == "migrated by the new version"  # no second restore
+
+
+def test_app_does_not_overwrite_a_result_the_verifier_already_wrote(env, monkeypatch):
+    from services import update_contract as c
+
+    world = World(env.data_dir)
+    V, spec, ctx = arm(monkeypatch, env, world)
+    assert V.run(spec) == "rolled_back"
+    cmds: list[str] = []
+    _app_fails_health(monkeypatch, cmds)
+    # the app still holds the stale in-memory "swapped" record
+    c._state = {"state": "updating", "current": dict(ctx), "last_result": None}
+    asyncio.run(c._verify(ctx))
+    assert cmds == []
+    saved = json.loads((env.data_dir / "update-state.json").read_text())
+    assert saved["current"] is None and saved["last_result"]["outcome"] == "rolled_back"
+    assert c._load()["state"] == "idle"
+
+
+def test_app_rolls_back_alone_when_no_verifier_is_running(env, monkeypatch):
+    from services import update_contract as c
+
+    V, spec, ctx = arm(monkeypatch, env, World(env.data_dir))
+    cmds: list[str] = []
+    _app_fails_health(monkeypatch, cmds)
+
+    async def ok(expected):
+        return expected == OLD or expected is None
+
+    state = {"n": 0}
+
+    async def hp(expected):
+        state["n"] += 1
+        return state["n"] > 1
+
+    monkeypatch.setattr(c, "health_pass", hp)
+    c._state = None
+    asyncio.run(c._verify(ctx))
+    assert any("checkout" in t for t in cmds)
+    assert json.loads((env.data_dir / "update-state.json").read_text())["last_result"]["outcome"] == "rolled_back"
+    assert not list(env.data_dir.glob("update-rollback-*.lock"))
+
+
+def test_status_says_when_the_verifier_is_off(env, monkeypatch):
+    from services import update_contract as c
+
+    _V, _spec, ctx = arm(monkeypatch, env, World(env.data_dir))
+    monkeypatch.setattr(c.updater, "check", lambda fresh=False: _check())
+    assert asyncio.run(c.status())["verifier"] == {"on": False, "unit": None}
+    c._load()["current"]["verifier"] = "ytdlp-update-verifier-x"
+    assert asyncio.run(c.status())["verifier"]["on"] is True
+
+
+async def _check():
+    return {"state": "up_to_date", "update_available": False, "latest": None, "message": ""}
