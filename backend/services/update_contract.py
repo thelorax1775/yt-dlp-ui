@@ -462,9 +462,17 @@ def _stand_down(ctx: dict, what: str) -> None:
     logger.info("update %s: %s; the verifier has it", ctx["id"], what)
 
 
+def _moved_elsewhere(ctx: dict) -> bool:
+    """True when another process finished this update or moved its phase since we last set it."""
+    if ctx.get("dry_run") or not _paths()[0].exists():
+        return False
+    cur = _disk_current(ctx)
+    return cur is None or cur.get("phase") != ctx.get("phase")
+
+
 def _finish(ctx: dict, outcome: str, detail: str = "", plan: list[str] | None = None) -> None:
-    if not ctx.get("dry_run") and _disk_current(ctx) is None and _paths()[0].exists():
-        _stand_down(ctx, "already finished elsewhere")
+    if _moved_elsewhere(ctx):
+        _stand_down(ctx, "already finished or taken over elsewhere")
         return
     st = _load()
     result = {"id": ctx["id"], "outcome": outcome, "from": ctx["from"], "to": ctx["to"], "finished_at": _stamp()}
@@ -731,6 +739,9 @@ def _expected(ctx: dict, which: str) -> str | None:
 async def _verify(ctx: dict) -> None:
     ok = await health_pass(_expected(ctx, "to"))
     if ok:
+        if _moved_elsewhere(ctx):
+            _stand_down(ctx, "the verifier took over before the health check passed")
+            return
         history_add(ctx, "health", "ok")
         pruned = backup.prune()
         _finish(ctx, "ok", f"pruned {len(pruned)} old backup(s)" if pruned else "")

@@ -209,6 +209,28 @@ def test_app_does_not_overwrite_a_result_the_verifier_already_wrote(env, monkeyp
     assert c._load()["state"] == "idle"
 
 
+def test_app_healthy_late_does_not_finish_ok_over_a_verifier_rollback(env, monkeypatch):
+    from services import update_contract as c
+
+    V, spec, ctx = arm(monkeypatch, env, World(env.data_dir))
+    f = V.Files(spec)
+    f.claim_rollback()
+    f.set_phase("rolling_back")  # the verifier's window ran out first
+
+    async def yes(expected):
+        return True
+
+    monkeypatch.setattr(c, "health_pass", yes)
+    pruned: list[int] = []
+    monkeypatch.setattr(c.backup, "prune", lambda *a, **k: pruned.append(1) or [])
+    c._state = None
+    asyncio.run(c._verify(ctx))
+    saved = json.loads((env.data_dir / "update-state.json").read_text())
+    assert saved["current"] is not None and saved["current"]["phase"] == "rolling_back"
+    assert saved["last_result"] is None or saved["last_result"]["outcome"] != "ok"
+    assert pruned == []
+
+
 def test_app_rolls_back_alone_when_no_verifier_is_running(env, monkeypatch):
     from services import update_contract as c
 
@@ -227,6 +249,7 @@ def test_app_rolls_back_alone_when_no_verifier_is_running(env, monkeypatch):
 
     monkeypatch.setattr(c, "health_pass", hp)
     c._state = None
+    c._load()["current"] = ctx  # as in the app: ctx is the state's own record
     asyncio.run(c._verify(ctx))
     assert any("checkout" in t for t in cmds)
     assert json.loads((env.data_dir / "update-state.json").read_text())["last_result"]["outcome"] == "rolled_back"
