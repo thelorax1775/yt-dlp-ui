@@ -264,6 +264,7 @@ def manual_reason() -> str | None:
 
 
 async def status(refresh: bool = False) -> dict:
+    expire_stale()
     st = _load()
     info = await updater.check(fresh=refresh)
     latest = info.get("latest")
@@ -319,6 +320,7 @@ async def start_apply(dry_run: bool, target_version: str | None) -> dict:
     if updater._start_update_lock.locked():
         raise ApplyError(409, "busy", "An update is already running.")
     async with updater._start_update_lock:
+        expire_stale()
         st = _load()
         if st["state"] != "idle" or (updater._task and not updater._task.done()):
             msg = "An update is already running."
@@ -365,7 +367,46 @@ async def start_apply(dry_run: bool, target_version: str | None) -> dict:
 
 def _set_phase(ctx: dict, phase: str) -> None:
     ctx["phase"] = phase
+    ctx["phase_at"] = time.time()
     _save()
+
+
+def stale_after() -> int:
+    """Seconds after a swap when nobody has finished the job: grace twice, plus a minute."""
+    return 2 * grace_seconds() + 60
+
+
+def expire_stale() -> bool:
+    """End a job that was swapped but that no process is finishing.
+
+    The swap replaces the process that runs the job, and only the NEW build
+    can finish it (resume()). If that build never starts, nothing rolls back;
+    an operator restarting any version later must not see 'updating' forever.
+    """
+    st = _load()
+    ctx = st["current"]
+    if not ctx or st["state"] not in ("updating", "rolling_back"):
+        return False
+    if updater._task is not None and not updater._task.done():
+        return False
+    if ctx.get("phase") not in ("swapped", "rollback_swapped"):
+        return False
+    if time.time() - float(ctx.get("phase_at") or 0) <= stale_after():
+        return False
+    _finish(ctx, "rollback_failed" if ctx["phase"] == "rollback_swapped" else "failed", _STALE_MSG(ctx))
+    return True
+
+
+def _restore_hint(ctx: dict) -> str:
+    where = f" The data backup is {ctx['backup']}." if ctx.get("backup") else ""
+    return f"Restore by hand: git checkout {str(ctx.get('from_sha'))[:7]}, rebuild, restart.{where}"
+
+
+def _STALE_MSG(ctx: dict) -> str:
+    return (
+        "The swap happened but the new version never reported healthy, and nothing rolled it back "
+        "(the automatic rollback needs the new build to start). " + _restore_hint(ctx)
+    )
 
 
 def _finish(ctx: dict, outcome: str, detail: str = "", plan: list[str] | None = None) -> None:
@@ -482,7 +523,12 @@ async def _real(ctx: dict) -> None:
     except updater.StepFailed as e:
         history_add(ctx, "fetch", "failed", str(e))
         if prev:
-            await updater._rollback(m, d, prev)
+            try:
+                await _revert_checkout(m, d, prev)
+            except updater.StepFailed as e2:
+                history_add(ctx, "rollback", "failed", str(e2))
+                _finish(ctx, "rollback_failed", f"{e}; putting the previous version back failed: {e2}")
+                return
         _finish(ctx, "rolled_back", f"{e}; the old version was never stopped")
         return
     # 4. swap (this process may be replaced here; resume() finishes the job)
@@ -497,7 +543,34 @@ async def _real(ctx: dict) -> None:
         await _rollback(ctx, f"swap failed: {e}", restore_data=False)
         return
     history_add(ctx, "swap", "ok")
+    if m == "docker":
+        # `up -d` runs in a detached helper: this container is still the OLD
+        # build for a while. Never judge the new build from the old process.
+        await _await_replacement(ctx)
+        return
     await _verify(ctx)
+
+
+async def _revert_checkout(m: str | None, d, prev: str) -> None:
+    """Put the checkout (and, for systemd, the build) back on ``prev``; raises StepFailed."""
+    await updater._run(["git", "checkout", "--quiet", "--detach", prev], d)
+    if m == "systemd":
+        for argv, env in updater._build_steps(m, d, prev):
+            await updater._run(argv, d, env)
+
+
+async def _await_replacement(ctx: dict) -> None:
+    """Docker: wait to be replaced. If we are still alive after the grace window the swap never happened."""
+    deadline = _now() + grace_seconds()
+    while _now() < deadline:
+        await _sleep(PROBE_INTERVAL)
+    history_add(ctx, "swap", "failed", "the running container was not replaced")
+    try:
+        await _revert_checkout(updater.mode(), updater.app_dir(), ctx["from_sha"])
+    except updater.StepFailed as e:
+        _finish(ctx, "rollback_failed", f"the swap did not replace this container; restoring the checkout failed: {e}")
+        return
+    _finish(ctx, "failed", "the swap did not replace the running container; the old version is still running")
 
 
 def _expected(ctx: dict, which: str) -> str | None:
@@ -571,7 +644,10 @@ def resume() -> None:
         "log": [f"Resuming update {ctx['id']} after restart ({phase})"],
     }
     updater._job["status"], updater._job["error"] = "restarting", None
-    if phase == "swapped" and not ctx.get("dry_run"):
+    wrong = _wrong_build(ctx, phase)
+    if wrong and not ctx.get("dry_run"):
+        _finish(ctx, "rollback_failed" if phase == "rollback_swapped" else "failed", f"{wrong} {_restore_hint(ctx)}")
+    elif phase == "swapped" and not ctx.get("dry_run"):
         st["state"] = "updating"
         updater._task = asyncio.create_task(_guard(ctx, _verify(ctx)))
     elif phase == "rollback_swapped":
@@ -579,6 +655,19 @@ def resume() -> None:
         updater._task = asyncio.create_task(_guard(ctx, _verify_rollback(ctx, "resumed after restart")))
     else:
         _finish(ctx, "failed", f"interrupted in step '{phase}' by a restart")
+
+
+def _wrong_build(ctx: dict, phase: str | None) -> str | None:
+    """After a restart: is the running build the one this phase should be running?"""
+    if phase not in ("swapped", "rollback_swapped"):
+        return None
+    want = ctx.get("to_sha") if phase == "swapped" else ctx.get("from_sha")
+    have = updater.installed_version()
+    if time.time() - float(ctx.get("phase_at") or time.time()) > stale_after():
+        return "Restarted long after the swap; the result of the update can no longer be judged."
+    if want and have != "unknown" and have != want:
+        return f"The backend restarted on build {have[:7]}, not the expected {str(want)[:7]}: the swap did not take."
+    return None
 
 
 async def _guard(ctx: dict, coro) -> None:

@@ -516,6 +516,16 @@ after fixing it by hand. Because the swap replaces the backend process, the new
 process finishes the health check on startup (the phase is saved in
 `update-state.json` in the data folder).
 
+**Limit: no rollback for a build that never starts.** Only the new build can
+run the post-swap health check and rollback. If it crash-loops before the
+backend boots, nothing rolls it back automatically. After about
+`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` (with the
+steps to restore by hand and the backup path in `last_result` and the history),
+and so does a backend that restarts on a build other than the target. In docker
+mode the old container never judges the new build: if it is still alive after
+the grace window the swap did not happen, and it ends `failed` with the
+checkout put back. A rollback that itself fails ends `rollback_failed`.
+
 **Backup location.** Before every swap the data folder (the folder of
 `DATABASE_PATH`: SQLite database, cookies, settings) is written to
 `yt-dlp-ui-<from-version>-<update id>.tar.gz` in `UPDATE_BACKUP_DIR`, next to

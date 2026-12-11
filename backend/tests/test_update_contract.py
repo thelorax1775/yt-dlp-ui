@@ -77,7 +77,10 @@ class Runner:
         argv = list(args)
         self.calls.append(argv)
         text = " ".join(argv)
-        rc = 1 if self.fail_on and self.fail_on in text else 0
+        if callable(self.fail_on):
+            rc = 1 if self.fail_on(text, self) else 0
+        else:
+            rc = 1 if self.fail_on and self.fail_on in text else 0
         out = b""
         if "rev-parse HEAD" in text:
             out = OLD.encode()
@@ -359,7 +362,8 @@ def test_health_failure_rolls_back_code_and_restores_data(client, env, monkeypat
 
 def test_build_failure_keeps_data_and_ends_rolled_back(client, env, monkeypatch):
     github(monkeypatch)
-    runner = Runner(env.data_dir, fail_on="npm")
+    # the new build's npm fails; rebuilding the old one afterwards works
+    runner = Runner(env.data_dir, fail_on=lambda text, r: "npm" in text and r.checked_out == NEW)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
     fake_health(monkeypatch, runner)
     client.post("/api/update/apply", headers=AUTH, json={})
@@ -481,6 +485,7 @@ def test_resume_after_restart_finishes_a_swapped_update(env, monkeypatch):
     github(monkeypatch)
     runner = Runner(env.data_dir)
     runner.checked_out = NEW
+    monkeypatch.setenv("APP_VERSION", NEW)  # the new build is what runs now
     fake_health(monkeypatch, runner)
     ctx = {"id": "u_20991231_1", "from": "2026.12.11", "to": NEW_VERSION, "from_sha": OLD, "to_sha": NEW,
            "dry_run": False, "backup": None, "phase": "swapped"}
@@ -508,3 +513,74 @@ def test_resume_marks_an_interrupted_early_phase_failed(env):
     c._state = None
     c.resume()
     assert c._load()["last_result"]["outcome"] == "failed" and c._load()["state"] == "idle"
+
+
+# ---- review round 2: never judge the new build from the old process ----
+
+
+def test_docker_swap_is_not_verified_by_the_old_process(client, env, monkeypatch):
+    """Same VERSION, `up -d` returns at once, the old container still answers: not 'ok'."""
+    from services.version import read_version
+
+    monkeypatch.setenv("UPDATE_MODE", "docker")
+    monkeypatch.setenv("UPDATE_HEALTH_GRACE_SECONDS", "10")
+    github(monkeypatch, version=read_version())  # no VERSION bump on the new commit
+    runner = Runner(env.data_dir)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
+    fake_health(monkeypatch, runner)  # old process keeps answering healthy
+    client.post("/api/update/apply", headers=AUTH, json={})
+    s = wait_idle(client)
+    assert s["last_result"]["outcome"] != "ok"
+    assert s["last_result"]["outcome"] == "failed" and s["state"] == "idle"
+    assert runner.checked_out == OLD  # checkout put back
+    assert list((env.tmp_path / "backups").glob("*.tar.gz"))  # backup not pruned/removed
+
+
+def test_resume_on_the_wrong_build_is_not_ok(env, monkeypatch):
+    from services import update_contract as c
+
+    github(monkeypatch)
+    runner = Runner(env.data_dir)
+    fake_health(monkeypatch, runner)
+    # APP_VERSION is still OLD: the swap did not put the target build in place
+    ctx = {"id": "u_20991231_3", "from": "x", "to": "y", "from_sha": OLD, "to_sha": NEW,
+           "dry_run": False, "backup": "/b/x.tar.gz", "phase": "swapped", "phase_at": time.time()}
+    c._load()["current"] = ctx
+    c._save()
+    c._state = None
+    c.resume()
+    last = c._load()["last_result"]
+    assert last["outcome"] == "failed" and c._load()["state"] == "idle"
+
+
+def test_swapped_job_nobody_finishes_times_out_to_failed(client, env, monkeypatch):
+    """The new build never starts: status must not say 'updating' forever."""
+    from services import update_contract as c
+
+    github(monkeypatch)
+    ctx = {"id": "u_20991231_4", "from": "x", "to": "y", "from_sha": OLD, "to_sha": NEW,
+           "dry_run": False, "backup": "/b/x.tar.gz", "phase": "swapped", "phase_at": time.time()}
+    c._load()["current"] = ctx
+    c._load()["state"] = "updating"
+    c._save()
+    s = client.get("/api/update/status", headers=AUTH).json()
+    assert s["state"] == "updating"  # still inside the window
+    ctx["phase_at"] = time.time() - c.stale_after() - 1
+    s = client.get("/api/update/status", headers=AUTH).json()
+    assert s["state"] == "idle" and s["last_result"]["outcome"] == "failed"
+    hist = client.get("/api/update/history", headers=AUTH).json()["entries"]
+    assert hist[-1]["step"] == "finish" and "Restore by hand" in hist[-1]["detail"]
+
+
+def test_failed_rollback_after_build_failure_is_rollback_failed(client, env, monkeypatch):
+    github(monkeypatch)
+    # the new build fails, and so does putting the old one back
+    runner = Runner(
+        env.data_dir,
+        fail_on=lambda text, r: ("npm" in text and r.checked_out == NEW) or ("detach " + OLD) in text,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
+    fake_health(monkeypatch, runner)
+    client.post("/api/update/apply", headers=AUTH, json={})
+    s = wait_idle(client)
+    assert s["last_result"]["outcome"] == "rollback_failed" and s["state"] == "failed"
