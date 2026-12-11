@@ -516,15 +516,26 @@ after fixing it by hand. Because the swap replaces the backend process, the new
 process finishes the health check on startup (the phase is saved in
 `update-state.json` in the data folder).
 
-**Limit: no rollback for a build that never starts.** Only the new build can
-run the post-swap health check and rollback. If it crash-loops before the
-backend boots, nothing rolls it back automatically. After about
-`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` (with the
-steps to restore by hand and the backup path in `last_result` and the history),
-and so does a backend that restarts on a build other than the target. In docker
-mode the old container never judges the new build: if it is still alive after
-the grace window the swap did not happen, and it ends `failed` with the
-checkout put back. A rollback that itself fails ends `rollback_failed`.
+**Rollback that outlives the swap.** Before the swap the updater copies
+`update_watchdog.py` (standard library only) out of the old checkout into
+`<data>/update-watchdog/<id>/` and starts it detached: a transient
+`systemd-run` unit (`ytdlp-update-watchdog-<id>`) in systemd mode, a detached
+helper container from the old image (`--volumes-from` the old container, on its
+network) in docker mode. After `2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s it
+probes the health URL; if the new build never came up healthy it restores the
+data from the backup, checks out the previous commit, rebuilds, restarts, checks
+the old build answers, and ends `rolled_back` (`last_result.by` is `watchdog`).
+A healthy new build is left alone and finishes through its own startup check. If
+the watchdog cannot be started (no `systemd-run`, no docker), the history says
+so and the update still runs, falling back to: after the watchdog's time plus
+30 minutes the status ends `failed` with the steps to restore by hand and the
+backup path. A backend that restarts on a build other than the target also ends
+`failed`. In docker mode the old container never judges the new build: if it is
+still alive after the grace window the swap did not happen, and it ends `failed`
+with the checkout put back. A rollback that itself fails ends `rollback_failed`.
+In systemd mode the backend user needs polkit/permission to start transient
+units (`systemd-run` as that user, in the system manager) for the watchdog to
+arm; without it you get the fallback above.
 
 **Backup location.** Before every swap the data folder (the folder of
 `DATABASE_PATH`: SQLite database, cookies, settings) is written to

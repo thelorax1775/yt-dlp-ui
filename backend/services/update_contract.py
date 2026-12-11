@@ -17,12 +17,15 @@ import hmac
 import json
 import logging
 import os
+import shutil
+import sys
 import time
 from pathlib import Path
 
 import httpx
 
 from services import update_backup as backup
+from services import update_watchdog
 from services import updater
 from services.version import read_version
 
@@ -38,6 +41,9 @@ DEFAULT_GRACE = 120
 MAX_GRACE = 600
 HISTORY_FILE = "update-history.jsonl"
 STATE_FILE = "update-state.json"
+WATCHDOG_DIR = "update-watchdog"
+# Time the watchdog is given, after it is due, to restore data and rebuild the old build.
+WATCHDOG_BUDGET = 1800
 
 _state: dict | None = None
 _remote_versions: dict[str, str | None] = {}
@@ -389,11 +395,16 @@ def expire_stale() -> bool:
         return False
     if updater._task is not None and not updater._task.done():
         return False
-    if ctx.get("phase") not in ("swapped", "rollback_swapped"):
+    if ctx.get("phase") not in ("swapped", "rollback_swapped", "rolling_back"):
         return False
-    if time.time() - float(ctx.get("phase_at") or 0) <= stale_after():
+    # An armed watchdog is due at stale_after() and then needs time to roll back.
+    limit = stale_after() + (WATCHDOG_BUDGET if ctx.get("watchdog") else 0)
+    if time.time() - float(ctx.get("phase_at") or 0) <= limit:
         return False
-    _finish(ctx, "rollback_failed" if ctx["phase"] == "rollback_swapped" else "failed", _STALE_MSG(ctx))
+    if ctx["phase"] in ("rollback_swapped", "rolling_back"):
+        _finish(ctx, "rollback_failed", "A rollback was started and nobody finished it. " + _restore_hint(ctx))
+    else:
+        _finish(ctx, "failed", _STALE_MSG(ctx))
     return True
 
 
@@ -405,7 +416,8 @@ def _restore_hint(ctx: dict) -> str:
 def _STALE_MSG(ctx: dict) -> str:
     return (
         "The swap happened but the new version never reported healthy, and nothing rolled it back "
-        "(the automatic rollback needs the new build to start). " + _restore_hint(ctx)
+        "(the automatic rollback needs the new build to start or the watchdog that outlives the swap to run). "
+        + _restore_hint(ctx)
     )
 
 
@@ -532,6 +544,7 @@ async def _real(ctx: dict) -> None:
         _finish(ctx, "rolled_back", f"{e}; the old version was never stopped")
         return
     # 4. swap (this process may be replaced here; resume() finishes the job)
+    await _arm_watchdog(ctx, m, d)
     _set_phase(ctx, "swapped")
     updater._job["status"] = "restarting"
     history_add(ctx, "swap", "started")
@@ -624,6 +637,99 @@ async def _verify_rollback(ctx: dict, why: str) -> None:
         _finish(ctx, "rollback_failed", f"{why}; the restored version is not healthy")
 
 
+# ---- the rollback that outlives the swap ----
+
+
+def _split_env(env: dict) -> tuple[dict, list[str]]:
+    """Values that may sit in the spec file, and secrets that are copied from the environment."""
+    plain = {k: v for k, v in env.items() if k not in update_watchdog.SECRETS}
+    return plain, [k for k in env if k in update_watchdog.SECRETS]
+
+
+def _watchdog_commands(m: str | None, d, sha: str) -> tuple[list, list]:
+    """The commands that put ``sha`` back: (build steps, restart steps), secrets by name only."""
+    build = [[["git", "checkout", "--quiet", "--detach", sha], {}, []]]
+    build += [[argv, *_split_env(env)] for argv, env in updater._build_steps(m, d, sha)]
+    apply_ = [[argv, *_split_env(env)] for argv, env in updater._apply_steps(m, d, sha)]
+    return build, apply_
+
+
+def _watchdog_launch(
+    m: str | None, ident: str, script: Path, spec_file: Path, image: str | None, network: str | None = None
+) -> list[str]:
+    name = f"ytdlp-update-watchdog-{backup.safe(ident)}"
+    if m == "docker":
+        # Detached helper from the OLD image (python, git and the docker CLI are in it), with the
+        # old container's mounts: data, backups, the docker socket and the checkout. The nested
+        # `compose up` replaces the old container, not this helper.
+        host = os.environ.get("HOSTNAME", "")
+        argv = ["docker", "run", "-d", "--rm", "--name", name, "--volumes-from", host]
+        if network:  # the compose network, so the replaced container is reachable by its service name
+            argv += ["--network", network]
+        for k in update_watchdog.SECRETS:
+            if os.environ.get(k):
+                argv += ["-e", k]
+        return [*argv, "--entrypoint", "python", image or "", str(script), str(spec_file)]
+    # A transient unit belongs to systemd, so restarting ytdlp-backend does not stop it.
+    argv = ["systemd-run", f"--unit={name}", "--collect", f"--uid={os.getuid()}", f"--gid={os.getgid()}",
+            "--description=yt-dlp-ui update watchdog", f"--setenv=PATH={os.environ.get('PATH', '')}",
+            f"--setenv=HOME={os.environ.get('HOME', '')}"]
+    for k in update_watchdog.SECRETS:
+        if os.environ.get(k):
+            argv.append(f"--setenv={k}")  # no value: systemd-run copies it from this environment
+    return [*argv, sys.executable, str(script), str(spec_file)]
+
+
+async def _arm_watchdog(ctx: dict, m: str | None, d) -> None:
+    """Start the verifier that runs from the OLD checkout and survives the swap.
+
+    Never fatal: without it the update still works and the status times out to
+    ``failed`` as before. The outcome is in the history.
+    """
+    try:
+        image = network = None
+        health_url = health_probe_url()
+        if m == "docker":
+            host = os.environ.get("HOSTNAME", "")
+            if not host:
+                raise updater.StepFailed("HOSTNAME is not set; cannot find this container")
+            fmt = "{{.Image}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}"
+            info = (await updater._run(["docker", "inspect", "--format", fmt, host], d)).split()
+            image, network = info[0], (info[1] if len(info) > 1 else None)
+            if not os.environ.get("UPDATE_HEALTH_URL", "").strip():
+                # 127.0.0.1 inside the helper is the helper itself
+                health_url = f"http://backend:8000{HEALTH_PATH}"
+        wd = backup.data_dir() / WATCHDOG_DIR
+        run_dir = wd / backup.safe(ctx["id"])
+        for old in wd.glob("*") if wd.is_dir() else []:
+            shutil.rmtree(old, ignore_errors=True)
+        run_dir.mkdir(parents=True)
+        src = Path(update_watchdog.__file__).resolve().parent
+        for f in ("update_watchdog.py", "update_backup.py"):
+            shutil.copy2(src / f, run_dir / f)
+        build, apply_ = _watchdog_commands(m, d, ctx["from_sha"])
+        spec = {
+            "id": ctx["id"], "from": ctx["from"], "to": ctx["to"], "armed_at": time.time(),
+            "app_dir": str(d), "data_dir": str(backup.data_dir()), "backup_dir": str(backup.backup_dir()),
+            "backup": ctx.get("backup"),
+            "state_file": str(_paths()[0]), "history_file": str(_paths()[1]),
+            "job_file": str(updater._state_file()),
+            "health_url": health_url, "grace": grace_seconds(),
+            "interval": PROBE_INTERVAL, "successes": PROBE_SUCCESSES,
+            "wait_seconds": stale_after(),
+            "expected_to": _expected(ctx, "to"), "expected_from": _expected(ctx, "from"),
+            "rollback_build": build, "rollback_apply": apply_,
+        }
+        spec_file = run_dir / "spec.json"
+        spec_file.write_text(json.dumps(spec))
+        await updater._run(_watchdog_launch(m, ctx["id"], run_dir / "update_watchdog.py", spec_file, image, network), d)
+    except (updater.StepFailed, OSError) as e:
+        history_add(ctx, "watchdog", "failed", f"no rollback outside the new build: {e}")
+        return
+    ctx["watchdog"] = True
+    history_add(ctx, "watchdog", "ok", "rollback that outlives the swap is armed")
+
+
 # ---- startup ----
 
 
@@ -644,6 +750,10 @@ def resume() -> None:
         "log": [f"Resuming update {ctx['id']} after restart ({phase})"],
     }
     updater._job["status"], updater._job["error"] = "restarting", None
+    if phase == "rolling_back" and ctx.get("by") == "watchdog" and not ctx.get("dry_run"):
+        # The watchdog that outlives the swap is rolling this update back; it finishes the job.
+        st["state"] = "rolling_back"
+        return
     wrong = _wrong_build(ctx, phase)
     if wrong and not ctx.get("dry_run"):
         _finish(ctx, "rollback_failed" if phase == "rollback_swapped" else "failed", f"{wrong} {_restore_hint(ctx)}")
