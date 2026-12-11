@@ -17,6 +17,8 @@ import hmac
 import json
 import logging
 import os
+import pwd
+import sys
 import time
 from pathlib import Path
 
@@ -38,6 +40,10 @@ DEFAULT_GRACE = 120
 MAX_GRACE = 600
 HISTORY_FILE = "update-history.jsonl"
 STATE_FILE = "update-state.json"
+VERIFIER_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "update_verifier.py"
+VERIFIER_BUDGET = 3600  # extra time the outside verifier gets for a rollback before the job is called stale
+DOCKER_CONTAINER = "ytdlp-backend"
+SECRET_ENV = ("UPDATE_ADMIN_TOKEN", "GITHUB_TOKEN")
 
 _state: dict | None = None
 _remote_versions: dict[str, str | None] = {}
@@ -290,6 +296,8 @@ async def status(refresh: bool = False) -> dict:
         backup={"kind": "tar", "location": str(backup.backup_dir()), "last_ok": backup.last_ok()},
         health_url=HEALTH_PATH,
         last_result=st["last_result"],
+        # during an update: is the rollback safety net that outlives the swap on?
+        verifier=({"on": bool(st["current"].get("verifier")), "unit": st["current"].get("verifier")} if st["current"] else None),
     )
     if info["state"] == "unreachable":
         out["check_error"] = info["message"]
@@ -371,9 +379,12 @@ def _set_phase(ctx: dict, phase: str) -> None:
     _save()
 
 
-def stale_after() -> int:
-    """Seconds after a swap when nobody has finished the job: grace twice, plus a minute."""
-    return 2 * grace_seconds() + 60
+def stale_after(ctx: dict | None = None) -> int:
+    """Seconds after a swap when nobody has finished the job: grace twice, plus a minute.
+
+    A job with an outside verifier gets its rollback time on top.
+    """
+    return 2 * grace_seconds() + 60 + (VERIFIER_BUDGET if ctx and ctx.get("verifier") else 0)
 
 
 def expire_stale() -> bool:
@@ -391,7 +402,7 @@ def expire_stale() -> bool:
         return False
     if ctx.get("phase") not in ("swapped", "rollback_swapped"):
         return False
-    if time.time() - float(ctx.get("phase_at") or 0) <= stale_after():
+    if time.time() - float(ctx.get("phase_at") or 0) <= stale_after(ctx):
         return False
     _finish(ctx, "rollback_failed" if ctx["phase"] == "rollback_swapped" else "failed", _STALE_MSG(ctx))
     return True
@@ -405,11 +416,64 @@ def _restore_hint(ctx: dict) -> str:
 def _STALE_MSG(ctx: dict) -> str:
     return (
         "The swap happened but the new version never reported healthy, and nothing rolled it back "
-        "(the automatic rollback needs the new build to start). " + _restore_hint(ctx)
+        "(neither the new build nor the update verifier finished the job). " + _restore_hint(ctx)
     )
 
 
+def _disk_current(ctx: dict) -> dict | None:
+    """This update's record as the state file has it now (another process may have moved it)."""
+    try:
+        cur = json.loads(_paths()[0].read_text()).get("current")
+    except (OSError, ValueError):
+        return None
+    return cur if isinstance(cur, dict) and cur.get("id") == ctx["id"] else None
+
+
+def _lock_path(ctx: dict) -> Path:
+    return _paths()[0].parent / f"update-rollback-{ctx['id']}.lock"
+
+
+def _claim_rollback(ctx: dict) -> bool:
+    """Take the lock the update verifier uses, so only one process rolls this update back."""
+    cur = _disk_current(ctx)
+    if cur is None or cur.get("phase") in ("rolling_back", "rollback_swapped"):
+        return False
+    try:
+        os.close(os.open(_lock_path(ctx), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return False
+    except OSError:
+        return True  # cannot lock (read-only dir?): behave as before rather than never roll back
+    return True
+
+
+def _stand_down(ctx: dict, what: str) -> None:
+    """The verifier owns this update now: adopt its state and touch nothing."""
+    global _state
+    _state = None
+    st = _load()
+    st["state"] = "rolling_back" if st["current"] else "idle"
+    job = updater._job
+    if job is not None and not st["current"]:
+        res = st["last_result"] or {}
+        good = res.get("outcome") == "ok"
+        job["status"] = "succeeded" if good else "failed"
+        job["error"] = None if good else (res.get("outcome") or "failed")
+    logger.info("update %s: %s; the verifier has it", ctx["id"], what)
+
+
+def _moved_elsewhere(ctx: dict) -> bool:
+    """True when another process finished this update or moved its phase since we last set it."""
+    if ctx.get("dry_run") or not _paths()[0].exists():
+        return False
+    cur = _disk_current(ctx)
+    return cur is None or cur.get("phase") != ctx.get("phase")
+
+
 def _finish(ctx: dict, outcome: str, detail: str = "", plan: list[str] | None = None) -> None:
+    if _moved_elsewhere(ctx):
+        _stand_down(ctx, "already finished or taken over elsewhere")
+        return
     st = _load()
     result = {"id": ctx["id"], "outcome": outcome, "from": ctx["from"], "to": ctx["to"], "finished_at": _stamp()}
     if plan is not None:
@@ -531,7 +595,13 @@ async def _real(ctx: dict) -> None:
                 return
         _finish(ctx, "rolled_back", f"{e}; the old version was never stopped")
         return
-    # 4. swap (this process may be replaced here; resume() finishes the job)
+    # 4. start the verifier that outlives the swap, then swap (this process may
+    # be replaced here; resume() or the verifier finishes the job)
+    try:
+        await _launch_verifier(ctx, m, d)
+    except (updater.StepFailed, OSError, KeyError) as e:
+        ctx.pop("verifier", None)
+        history_add(ctx, "verifier", "failed", f"not started ({e}); a build that never starts will not be rolled back")
     _set_phase(ctx, "swapped")
     updater._job["status"] = "restarting"
     history_add(ctx, "swap", "started")
@@ -549,6 +619,93 @@ async def _real(ctx: dict) -> None:
         await _await_replacement(ctx)
         return
     await _verify(ctx)
+
+
+def _split_secrets(env: dict) -> tuple[dict, list[str]]:
+    return {k: v for k, v in env.items() if k not in SECRET_ENV}, [k for k in env if k in SECRET_ENV]
+
+
+def verifier_spec(ctx: dict, m: str, d: Path) -> dict:
+    """Everything the standalone verifier needs. Holds no secret: those pass by name."""
+    pass_env: list[str] = []
+
+    def steps(items):
+        out = []
+        for argv, env in items:
+            plain, names = _split_secrets(env)
+            pass_env.extend(n for n in names if n not in pass_env)
+            out.append([list(argv), plain])
+        return out
+
+    prepare = [[["git", "checkout", "--quiet", "--detach", ctx["from_sha"]], {}]]
+    prepare += steps(updater._build_steps(m, d, ctx["from_sha"]))
+    apply = steps(updater._apply_steps(m, d, ctx["from_sha"]))
+    spec = {
+        "id": ctx["id"], "from": ctx["from"], "to": ctx["to"],
+        "from_sha": ctx["from_sha"], "to_sha": ctx["to_sha"],
+        "data_dir": str(backup.data_dir()), "backup_dir": str(backup.backup_dir()), "app_dir": str(d),
+        "grace": grace_seconds(),
+        "expected_to": _expected(ctx, "to"), "expected_from": _expected(ctx, "from"),
+        "rollback_prepare": prepare, "rollback_apply": apply, "pass_env": pass_env,
+        "health_url": health_probe_url(),
+    }
+    if m == "docker":
+        spec["health_url"] = os.environ.get("UPDATE_VERIFIER_HEALTH_URL", "").strip() or f"http://backend:8000{HEALTH_PATH}"
+        spec["identify_argv"] = [
+            "docker", "inspect", "-f", "{{range .Config.Env}}{{.}} {{end}}", backend_container(),
+        ]
+        spec["identify_prefix"] = "APP_VERSION="
+    elif os.environ.get("UPDATE_VERIFIER_HEALTH_URL", "").strip():
+        spec["health_url"] = os.environ["UPDATE_VERIFIER_HEALTH_URL"].strip()
+    return spec
+
+
+def backend_container() -> str:
+    return os.environ.get("UPDATE_BACKEND_CONTAINER", "").strip() or DOCKER_CONTAINER
+
+
+async def _launch_verifier(ctx: dict, m: str, d: Path) -> None:
+    """Start a detached verifier from THIS (old) checkout; it survives the swap.
+
+    systemd: a transient unit (``systemd-run``). docker: a helper container made
+    from the running (old) image that borrows its mounts. Either runs
+    scripts/update_verifier.py, a standard-library-only copy that needs none
+    of the new build. Raises StepFailed when it cannot be started.
+    """
+    if not VERIFIER_SCRIPT.is_file():
+        raise updater.StepFailed("the verifier script is missing")
+    data = backup.data_dir()
+    stem = f"update-verifier-{backup.safe(ctx['id'])}"
+    script, spec_file = data / (stem + ".py"), data / (stem + ".json")
+    script.write_text(VERIFIER_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    spec = verifier_spec(ctx, m, d)
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+    unit = f"ytdlp-update-verifier-{backup.safe(ctx['id'])}"
+    secrets = {k: os.environ[k] for k in SECRET_ENV if os.environ.get(k)}
+    if m == "docker":
+        c = backend_container()
+        image = await updater._run(["docker", "inspect", "-f", "{{.Image}}", c], d)
+        net = (await updater._run(
+            ["docker", "inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", c], d
+        )).split()
+        if not image.strip() or not net:
+            raise updater.StepFailed("could not find the image or network of the running backend container")
+        argv = ["docker", "run", "-d", "--rm", "--name", unit, "--volumes-from", c, "--network", net[0]]
+        for k in secrets:
+            argv += ["-e", k]
+        argv += ["--entrypoint", "python", image.strip(), str(script), str(spec_file)]
+    else:
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            raise updater.StepFailed("cannot name the service user") from None
+        argv = ["systemd-run", "--unit", unit, "--collect", "-p", f"User={user}", "-p", f"WorkingDirectory={d}",
+                "--setenv=PATH", "--setenv=HOME"]
+        argv += [f"--setenv={k}" for k in secrets]
+        argv += [sys.executable, str(script), str(spec_file)]
+    await updater._run(argv, d, secrets)
+    ctx["verifier"] = unit
+    history_add(ctx, "verifier", "started", f"{unit} watches the swap from outside the new build")
 
 
 async def _revert_checkout(m: str | None, d, prev: str) -> None:
@@ -582,6 +739,9 @@ def _expected(ctx: dict, which: str) -> str | None:
 async def _verify(ctx: dict) -> None:
     ok = await health_pass(_expected(ctx, "to"))
     if ok:
+        if _moved_elsewhere(ctx):
+            _stand_down(ctx, "the verifier took over before the health check passed")
+            return
         history_add(ctx, "health", "ok")
         pruned = backup.prune()
         _finish(ctx, "ok", f"pruned {len(pruned)} old backup(s)" if pruned else "")
@@ -592,6 +752,9 @@ async def _verify(ctx: dict) -> None:
 
 async def _rollback(ctx: dict, why: str, restore_data: bool) -> None:
     m, d = updater.mode(), updater.app_dir()
+    if not _claim_rollback(ctx):
+        _stand_down(ctx, "another process is rolling back")
+        return
     st = _load()
     st["state"] = "rolling_back"
     _set_phase(ctx, "rolling_back")
@@ -611,11 +774,26 @@ async def _rollback(ctx: dict, why: str, restore_data: bool) -> None:
     except (backup.BackupError, updater.StepFailed) as e:
         history_add(ctx, "rollback", "failed", str(e))
         _finish(ctx, "rollback_failed", f"{why}; rollback failed: {e}")
+        _release_lock(ctx)
         return
     await _verify_rollback(ctx, why)
 
 
+def _release_lock(ctx: dict) -> None:
+    try:
+        _lock_path(ctx).unlink()
+    except OSError:
+        pass
+
+
 async def _verify_rollback(ctx: dict, why: str) -> None:
+    try:
+        await _verify_rollback_inner(ctx, why)
+    finally:
+        _release_lock(ctx)
+
+
+async def _verify_rollback_inner(ctx: dict, why: str) -> None:
     if await health_pass(_expected(ctx, "from")):
         history_add(ctx, "rollback", "ok", "previous version is healthy again")
         _finish(ctx, "rolled_back", why)
@@ -663,7 +841,7 @@ def _wrong_build(ctx: dict, phase: str | None) -> str | None:
         return None
     want = ctx.get("to_sha") if phase == "swapped" else ctx.get("from_sha")
     have = updater.installed_version()
-    if time.time() - float(ctx.get("phase_at") or time.time()) > stale_after():
+    if time.time() - float(ctx.get("phase_at") or time.time()) > stale_after(ctx):
         return "Restarted long after the swap; the result of the update can no longer be judged."
     if want and have != "unknown" and have != want:
         return f"The backend restarted on build {have[:7]}, not the expected {str(want)[:7]}: the swap did not take."
