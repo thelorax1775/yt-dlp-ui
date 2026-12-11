@@ -559,8 +559,9 @@ itself, and no check in `./check.sh` talks to it.
 live instance**: `UPDATE_ADMIN_TOKEN` and `UPDATE_MODE` are not set, so
 `POST /api/update` answers `403` and `/api/update/check` reports
 `"update_enabled": false`. The card only shows whether a newer commit exists
-on GitHub. Updating the live instance is therefore a manual `git pull` +
-`docker compose up -d --build` (below). Enabling the in-app updater means
+on GitHub. Updating the live instance is therefore a manual
+`git pull --ff-only origin main` + `docker compose up -d --build` (below).
+Enabling the in-app updater means
 mounting the Docker socket into the backend, which is root-equivalent on the
 host — that is a deliberate choice, not a default.
 
@@ -575,7 +576,10 @@ cd /opt/stacks/ytdlp
 
 # 1. Back up the data first (see "Backup and restore" below). Do not skip it.
 # 2. Pull the new code.
-git pull --ff-only
+#    The checkout on this host sits on a detached HEAD (it was deployed from a
+#    commit), so a plain `git pull --ff-only` fails with "You are not currently
+#    on a branch". Always name the branch to pull.
+git pull --ff-only origin main
 
 # 3. Rebuild and restart both containers.
 docker compose up -d --build
@@ -620,6 +624,9 @@ in `downloads/` and is not part of the backup.
 cd /opt/stacks/ytdlp
 # Stop the backend so the database is not written while it is copied.
 docker compose stop backend
+# /opt/backups does not exist on the live host, so create it first: tar
+# fails with "Cannot open: No such file or directory" otherwise.
+mkdir -p /opt/backups
 tar czf /opt/backups/ytdlp-data-$(date +%F).tar.gz data
 docker compose start backend
 ```
