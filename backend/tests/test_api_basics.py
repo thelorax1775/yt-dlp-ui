@@ -2,6 +2,7 @@
 
 import os
 import stat
+from pathlib import Path
 
 NETSCAPE_COOKIES = (
     "# Netscape HTTP Cookie File\n"
@@ -16,10 +17,8 @@ def test_health(client):
     body = response.json()
     assert body["status"] == "ok"
     # The version is read from the VERSION file, not hard-coded here.
-    from pathlib import Path
-
     version_file = Path(__file__).resolve().parents[2] / "VERSION"
-    assert body["version"] == version_file.read_text(encoding="utf-8").strip()
+    assert body.get("version") == version_file.read_text(encoding="utf-8").strip()
 
 
 def test_startup_creates_database_in_temp_dir(client, backend):

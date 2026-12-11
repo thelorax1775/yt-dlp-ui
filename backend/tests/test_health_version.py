@@ -19,7 +19,7 @@ def test_health_reports_the_version_file(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["version"] == expected
+    assert body.get("version") == expected
 
 
 def test_version_is_a_date(client):
@@ -28,7 +28,7 @@ def test_version_is_a_date(client):
     assert len(expected) == 10
     assert expected == f"{expected[:4]}.{expected[5:7]}.{expected[8:10]}"
     assert expected[:4].isdigit() and expected[5:7].isdigit() and expected[8:].isdigit()
-    assert client.get("/api/health").json()["version"] == expected
+    assert client.get("/api/health").json().get("version") == expected
 
 
 def test_the_docker_build_context_copy_matches_the_root_file():
@@ -48,7 +48,7 @@ def test_version_is_unknown_when_no_version_file_exists(client, monkeypatch):
     monkeypatch.setattr(version, "version_file_candidates", lambda: [])
 
     assert version.read_version() == "unknown"
-    assert client.get("/api/health").json()["version"] == "unknown"
+    assert client.get("/api/health").json().get("version") == "unknown"
 
 
 def test_version_is_found_in_the_docker_image_layout(tmp_path):
