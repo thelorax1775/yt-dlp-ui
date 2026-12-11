@@ -10,6 +10,7 @@ from models.database import init_db, seed_settings
 from services.cookies import ensure_cookies_file
 from services.download_manager import manager
 from services.share_manager import auto_mount_all
+from services.update_contract import resume as resume_update
 from services.updater import resolve_after_restart
 from services.version import read_version
 
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     resolve_after_restart()
+    resume_update()
     await init_db()
     await seed_settings()
     await ensure_cookies_file()

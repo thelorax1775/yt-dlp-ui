@@ -10,6 +10,9 @@ services:
       # Same path inside and outside, so relative paths in docker-compose.yml
       # resolve to the same host folders when the updater runs compose.
       - ${APP_DIR:?set APP_DIR to this folder's absolute path}:${APP_DIR}
+      # Where the updater writes the data backup it takes before every update.
+      # Keep it OUTSIDE ./data so a backup never contains older backups.
+      - ${UPDATE_BACKUP_HOST_DIR:-./update-backups}:/backups
     environment:
       - UPDATE_MODE=docker
       - UPDATE_APP_DIR=${APP_DIR}
@@ -18,5 +21,8 @@ services:
       # file you also use here, in order, and start the stack with the same -f list.
       - UPDATE_COMPOSE_FILES=docker-compose.yml,docker-compose.update.yml
       - UPDATE_ADMIN_TOKEN=${UPDATE_ADMIN_TOKEN:?set UPDATE_ADMIN_TOKEN}
+      - UPDATE_BACKUP_DIR=/backups
+      # Optional: a separate token for the contract endpoints (Authorization: Bearer).
+      - UPDATE_TOKEN=${UPDATE_TOKEN:-}
       # Optional, for a private repository (read access to contents).
       - GITHUB_TOKEN=${GITHUB_TOKEN:-}
