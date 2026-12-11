@@ -33,7 +33,7 @@ export const api = {
   checkUpdate: () => handle<UpdateCheck>(fetch("/api/update/check")),
 
   getUpdateStatus: () =>
-    handle<{ job: UpdateJob | null }>(fetch("/api/update/status")),
+    handle<{ job: UpdateJob | null }>(fetch("/api/update/job")),
 
   startUpdate: (adminToken: string) =>
     handle<{ job: UpdateJob }>(

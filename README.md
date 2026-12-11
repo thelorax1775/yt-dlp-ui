@@ -157,8 +157,11 @@ nginx.conf         # example reverse proxy
 | POST   | `/api/shares/{id}/mount` | Mount a share                     |
 | POST   | `/api/shares/{id}/unmount` | Unmount a share                 |
 | GET    | `/api/update/check`      | Installed vs newest GitHub version |
-| GET    | `/api/update/status`     | Last update job and its log        |
+| GET    | `/api/update/job`        | Last update job and its log (used by Settings → Updates) |
 | POST   | `/api/update`            | Start the update (needs `X-Admin-Token`) |
+| GET    | `/api/update/status`     | Update contract status (B1), needs a token |
+| POST   | `/api/update/apply`      | Update contract apply (B2), needs a token |
+| GET    | `/api/update/history`    | Update history lines (B7), needs a token |
 | GET    | `/api/files?path=`       | List a folder in the download dir |
 | DELETE | `/api/files?path=`       | Delete a file or folder           |
 | POST   | `/api/files/rename`      | Rename a file or folder           |
@@ -452,7 +455,7 @@ changes; check out the exact commit GitHub reported (nothing from the request
 chooses the version); build (`docker compose build`, or `pip install` + `npm ci`
 + `npm run build`); only then restart. If any step fails, the checkout goes back
 to the old commit and the old version keeps running. The database, `data/`,
-downloads and settings are never touched. On systemd the build runs in place (the live `backend/venv` and `frontend/.next`), so a failed build can leave them partly updated; rerun the manual fallback below to repair.
+downloads and settings are not modified by the update itself (the contract apply above also backs `data/` up first). On systemd the build runs in place (the live `backend/venv` and `frontend/.next`), so a failed build can leave them partly updated; rerun the manual fallback below to repair.
 
 Enable it with environment variables on the backend:
 
@@ -482,6 +485,67 @@ Enable it with environment variables on the backend:
   `ytdlp-backend.service`, and allow the service user to run
   `systemctl restart ytdlp-backend ytdlp-frontend` (a polkit rule: the updater runs `systemctl` without `sudo`, so a sudoers rule does not help; the units are named as in [Deployment](#option-b--bare-metal-systemd--nginx)).
   Run the update commands as the user that owns the checkout.
+
+### Update contract (for the homelab update engine)
+
+The backend also speaks the homelab update contract (v1, method `git-build`),
+so a tool can check and apply updates without the UI. All three endpoints need
+`Authorization: Bearer <token>` (the `X-Admin-Token` header of the UI works
+too); a missing or wrong token answers `401` with
+`{"error":"unauthorized","message":"..."}`. Errors always use the
+`{"error": code, "message": text}` shape.
+
+| Endpoint | What it does |
+| -------- | ------------ |
+| `GET /api/update/status[?refresh=1]` | `contract`, `name` (`yt-dlp-ui`), `current_version` (the `VERSION` file), `latest_version` (the `VERSION` file at the newest GitHub commit), `update_available`, `method` (`git-build`), `state` (`idle`/`updating`/`rolling_back`/`failed`), `can_apply` (false with a `manual_reason` while `UPDATE_MODE` is unset), `backup` (`kind: tar`, `location`, `last_ok`), `health_url` (`/api/health`), `last_result`. Never changes anything. |
+| `POST /api/update/apply` | Body (all optional): `{"dry_run": false, "target_version": null, "skip_backup": false}`. `202` with `{"id","state","dry_run"}` and `Location: /api/update/status`; runs in the background, poll status until `state` is `idle` (or `failed`) and read `last_result`. `409` when an update is running or `can_apply` is false, `412` when nothing newer exists, `400` for `skip_backup` (never allowed) or a `target_version` other than the newest. |
+| `GET /api/update/history?limit=50` | The latest history lines. |
+
+`dry_run: true` fetches the target commit, checks free disk space and that the
+backup folder is writable, changes nothing and ends `dry_run_ok` (or
+`dry_run_failed`) with the steps it would run in `last_result.plan`.
+
+A real apply: preflight (disk space; the app must be healthy now), **backup**,
+build the new version, swap, then probe `/api/health` (3 successes 5 s apart
+within the grace window, and the reported version must be the target). If the
+health check fails the updater restores the data from the backup, checks out
+the previous commit, rebuilds and restarts, and ends `rolled_back`. A failed
+backup ends `backup_failed` and nothing is touched. A failed rollback ends
+`rollback_failed` with state `failed` and is not retried; restart the backend
+after fixing it by hand. Because the swap replaces the backend process, the new
+process finishes the health check on startup (the phase is saved in
+`update-state.json` in the data folder).
+
+**Limit: no rollback for a build that never starts.** Only the new build can
+run the post-swap health check and rollback. If it crash-loops before the
+backend boots, nothing rolls it back automatically. After about
+`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` (with the
+steps to restore by hand and the backup path in `last_result` and the history),
+and so does a backend that restarts on a build other than the target. In docker
+mode the old container never judges the new build: if it is still alive after
+the grace window the swap did not happen, and it ends `failed` with the
+checkout put back. A rollback that itself fails ends `rollback_failed`.
+
+**Backup location.** Before every swap the data folder (the folder of
+`DATABASE_PATH`: SQLite database, cookies, settings) is written to
+`yt-dlp-ui-<from-version>-<update id>.tar.gz` in `UPDATE_BACKUP_DIR`, next to
+a `.sha256` checksum and a `.json` manifest. The archive is checked (size,
+checksum, readable) before anything is stopped, and the newest 3 are kept.
+With `docker-compose.update.yml` the folder is `/backups` in the container,
+mounted from `UPDATE_BACKUP_HOST_DIR` (default `./update-backups`; point it
+outside `./data`). Downloads are not part of the backup. Restore by hand with
+`tar -xzf <file> -C <data folder> --strip-components=1 data`.
+
+History is appended as JSON lines to `update-history.jsonl` in the data folder
+(`id, ts, step, outcome, from, to, dry_run, detail`); tokens are never written.
+
+| Variable | Purpose |
+| -------- | ------- |
+| `UPDATE_TOKEN` / `UPDATE_TOKEN_FILE` | Bearer token for the contract endpoints (the file is read on each request). `UPDATE_ADMIN_TOKEN` is accepted as well. |
+| `UPDATE_BACKUP_DIR` | Backup folder (default `<data folder>/update-backups`). |
+| `UPDATE_HEALTH_URL` | URL probed after the swap (default `http://127.0.0.1:8000/api/health`). |
+| `UPDATE_HEALTH_GRACE_SECONDS` | Health grace window, 5 to 600 (default 120). |
+| `UPDATE_MIN_FREE_MB` | Free disk space kept beyond the backup size (default 500). |
 
 **Manual fallback** (always works): `git pull`, then
 `docker compose up -d --build` (Docker; if you enabled the updater, repeat the

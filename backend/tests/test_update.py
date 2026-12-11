@@ -357,7 +357,10 @@ def test_update_endpoint_with_token_starts_job_and_status_is_pollable(client, up
     assert r.json()["job"]["target"] == NEW  # body is ignored
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        job = client.get("/api/update/status").json()["job"]
+        polled = client.get("/api/update/job")
+        assert polled.status_code == 200, polled.text
+        job = polled.json().get("job")
+        assert job, polled.text
         if job["status"] != "running":
             break
         time.sleep(0.02)
