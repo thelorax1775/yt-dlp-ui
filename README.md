@@ -357,9 +357,27 @@ Open **http://localhost:3000** and paste a URL.
 
 ## Running the checks
 
+One command runs everything:
+
+```bash
+./check.sh
+```
+
+It exits `0` when the checkout is healthy and `1` when a check fails. It runs
+the same steps as CI — backend `pytest -q`, then frontend `npm ci`, `lint`,
+`typecheck`, `test:unit`, `build` and `test:smoke` — but **not** the Docker
+image job, which needs Docker. `./check.sh backend` and `./check.sh frontend`
+run only one half.
+
+The script needs no secrets and never contacts the running instance. The first
+run installs the dependencies (pip, npm) and therefore needs internet access;
+after that the checks run offline. It reuses `backend/.venv` or
+`backend/venv` when one is there and creates `backend/.venv` otherwise. Node 22
+is required for the frontend half.
+
 GitHub Actions (`.github/workflows/ci.yml`) runs three jobs on every pull
 request and on every push to `main`: `backend`, `frontend` and
-`frontend-image`. Run the same checks locally before pushing.
+`frontend-image`. Run `./check.sh` locally before pushing.
 
 **Backend** (Python 3.12, pytest):
 
@@ -392,6 +410,24 @@ and that `/_next/image` answers 404 without the server opening any outbound
 connection. CI also builds the frontend Docker image (`frontend-image` job)
 and checks that it runs on Node 22 as the unprivileged `node` user.
 
+### Version
+
+The `VERSION` file at the repository root is the single source of the app
+version (`YYYY.MM.DD`). The backend serves it as the `version` field of
+`GET /api/health` — through the frontend proxy on port 3000 when it is
+deployed, or directly on the backend port otherwise:
+
+```bash
+curl http://localhost:3000/api/health   # via the frontend proxy
+# {"status":"ok","version":"2026.12.11"}
+```
+
+When the file is missing the answer is `"unknown"`, never a guess. The Docker
+image ships a copy of the file (`backend/VERSION`, the build context is
+`./backend`); a test fails when that copy drifts from the root file. Bump the
+version by editing the root `VERSION` file and copying it to
+`backend/VERSION`.
+
 ## Updating
 
 **Settings → Updates** shows the installed version (the commit it was built
@@ -401,6 +437,12 @@ The button is disabled when you are up to date, when GitHub cannot be reached,
 or when updating is not enabled on the install. **Update** asks for the admin
 token, then runs as a background job; the card polls its log and the app
 restarts when the new version is ready.
+
+> This section describes the in-app updater, which is **off on the live
+> instance**. See [Where it is deployed](#where-it-is-deployed) and
+> [Updating the deployed instance](#updating-the-deployed-instance) for how
+> the running stack is actually updated, and back up the `data/` directory
+> first either way.
 
 The version check is cached for 10 minutes to avoid exhausting GitHub's
 unauthenticated rate limit.
@@ -490,6 +532,122 @@ To run natively instead:
 > **Tip (all platforms):** if a download fails immediately, it's almost always
 > because `yt-dlp` or `ffmpeg` can't be found. Verify them in **Settings** or run
 > `yt-dlp --version` / `ffmpeg -version` in the same shell that starts the backend.
+
+---
+
+## Where it is deployed
+
+The instance in daily use is a **Proxmox VM 103** (node `pve-1`, VM name
+`docker`, 2 cores / 8 GB), reachable on the LAN at **`192.168.10.144`**:
+
+| What | Where |
+| ---- | ----- |
+| Checkout | `/opt/stacks/ytdlp` (a git clone, deployed from `main`) |
+| Stack | Docker Compose: `ytdlp-backend` + `ytdlp-frontend` |
+| Web UI | `http://192.168.10.144:3000` |
+| API health | `http://192.168.10.144:3000/api/health` → `{"status":"ok","version":"..."}` |
+| Data | `/opt/stacks/ytdlp/data` — the SQLite database and `cookies.txt` |
+| Downloads | `/opt/stacks/ytdlp/downloads` (the `DOWNLOAD_DIR` bind mount) |
+
+The instance runs the **Docker Compose** option below. It is used daily, so
+treat it as production: nothing in this repository's tooling deploys to it by
+itself, and no check in `./check.sh` talks to it.
+
+### The live updater is off
+
+**Settings → Updates** is visible, but the update button is **disabled on the
+live instance**: `UPDATE_ADMIN_TOKEN` and `UPDATE_MODE` are not set, so
+`POST /api/update` answers `403` and `/api/update/check` reports
+`"update_enabled": false`. The card only shows whether a newer commit exists
+on GitHub. Updating the live instance is therefore a manual `git pull` +
+`docker compose up -d --build` (below). Enabling the in-app updater means
+mounting the Docker socket into the backend, which is root-equivalent on the
+host — that is a deliberate choice, not a default.
+
+---
+
+## Updating the deployed instance
+
+The live stack is a plain git checkout plus Docker Compose. To update it:
+
+```bash
+cd /opt/stacks/ytdlp
+
+# 1. Back up the data first (see "Backup and restore" below). Do not skip it.
+# 2. Pull the new code.
+git pull --ff-only
+
+# 3. Rebuild and restart both containers.
+docker compose up -d --build
+
+# 4. Check that the app came back healthy.
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Step 4 must answer `{"status":"ok","version":"..."}` with the version you
+expect from the `VERSION` file. If the build or the health check fails, roll
+back to the previous commit and rebuild:
+
+```bash
+cd /opt/stacks/ytdlp
+git log --oneline -3                  # find the commit that was running
+git checkout <old-commit>
+docker compose up -d --build
+```
+
+The in-app **Update** button is the same thing with the steps done for you
+(fetch, build, restart, roll back the checkout on failure) — but it is off
+live, see [The live updater is off](#the-live-updater-is-off). It never
+touches the data directory, so it is not a backup.
+
+### Backup and restore
+
+Everything that matters lives in the **`data/`** directory:
+
+| File | What is inside |
+| ---- | -------------- |
+| `data/ytdlp_ui.db` | the SQLite database: settings, mounted shares, history, queued and finished jobs |
+| `data/cookies.txt` | the cookies exported for age-gated / sign-in videos (file mode `0600`) |
+
+The database is not just state — its `settings` table stores the pasted
+cookie text and its `shares` table stores SMB user names and passwords, so an
+archive of it is as sensitive as the cookies file. The downloaded media lives
+in `downloads/` and is not part of the backup.
+
+**Back up** (run on the host, as root):
+
+```bash
+cd /opt/stacks/ytdlp
+# Stop the backend so the database is not written while it is copied.
+docker compose stop backend
+tar czf /opt/backups/ytdlp-data-$(date +%F).tar.gz data
+docker compose start backend
+```
+
+Keep the archive outside the checkout (it contains session cookies — treat it
+as a secret) and check it is not empty:
+
+```bash
+ls -l /opt/backups/ytdlp-data-*.tar.gz
+tar tzf /opt/backups/ytdlp-data-2026-12-11.tar.gz
+```
+
+**Restore** (run on the host, as root):
+
+```bash
+cd /opt/stacks/ytdlp
+docker compose stop backend
+# Move the current data aside first, so a bad restore is not the last copy.
+mv data "data.broken.$(date +%s)"
+tar xzf /opt/backups/ytdlp-data-2026-12-11.tar.gz
+docker compose start backend
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Restoring replaces the database and the cookies with the backed-up ones; the
+history and the settings come back as they were at backup time. After a
+restore the backend is reachable again within a few seconds and the jobs that
+were queued at backup time are shown as interrupted.
 
 ---
 

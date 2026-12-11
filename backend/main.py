@@ -11,6 +11,7 @@ from services.cookies import ensure_cookies_file
 from services.download_manager import manager
 from services.share_manager import auto_mount_all
 from services.updater import resolve_after_restart
+from services.version import read_version
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -73,4 +74,6 @@ app.include_router(update.router, prefix="/api", tags=["update"])
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    # The version comes from the VERSION file (see services/version.py); if
+    # that file is missing the answer is "unknown", never a guess.
+    return {"status": "ok", "version": read_version()}
