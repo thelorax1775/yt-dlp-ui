@@ -516,15 +516,36 @@ after fixing it by hand. Because the swap replaces the backend process, the new
 process finishes the health check on startup (the phase is saved in
 `update-state.json` in the data folder).
 
-**Limit: no rollback for a build that never starts.** Only the new build can
-run the post-swap health check and rollback. If it crash-loops before the
-backend boots, nothing rolls it back automatically. After about
-`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` (with the
-steps to restore by hand and the backup path in `last_result` and the history),
-and so does a backend that restarts on a build other than the target. In docker
-mode the old container never judges the new build: if it is still alive after
-the grace window the swap did not happen, and it ends `failed` with the
-checkout put back. A rollback that itself fails ends `rollback_failed`.
+**A build that never starts is rolled back too.** Just before the swap the
+updater starts a verifier that outlives it and needs none of the new code:
+`backend/scripts/update_verifier.py` (standard library only), copied from the
+OLD checkout into the data folder together with a spec file (no secret in
+either; tokens pass by variable name). In systemd mode it runs as a transient
+unit (`systemd-run`, named `ytdlp-update-verifier-<id>`, as the service user);
+in docker mode as a detached helper container made from the old image
+(`--volumes-from` the backend, same network). It waits for the swap, then does
+the same probe as the app (3 successes 5 s apart within
+`UPDATE_HEALTH_GRACE_SECONDS`, and the reported version, plus in docker mode the
+container's `APP_VERSION`, must be the target). If the new build never gets
+healthy it restores the data from the tar backup, checks out the old commit,
+rebuilds, restarts, probes again and records `rolled_back` (or
+`rollback_failed`) in `update-state.json` and `update-history.jsonl`. When the
+new build does start, whichever of the two finishes first wins; a lock file
+keeps them from rolling back twice. If the old build never stopped (the swap
+did not take) the verifier stands down. Docker mode needs the backend container
+name (`UPDATE_BACKEND_CONTAINER`, default `ytdlp-backend`) and reaches it at
+`http://backend:8000` (override with `UPDATE_VERIFIER_HEALTH_URL`).
+
+**Remaining limit.** If the verifier itself cannot be started (the history shows
+`verifier failed`) a build that never starts is not rolled back: after about
+`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` with the steps
+to restore by hand and the backup path, as it does when the verifier dies
+too (a rollback in progress gets one more hour before that). The same happens
+for a backend that restarts on a build other than the target. In docker mode the
+old container never judges the new build: if it is still alive after the grace
+window the swap did not happen, and it ends `failed` with the checkout put
+back. A rollback that itself fails ends `rollback_failed`. This path has been
+tested with fakes only, not against a real docker or systemd swap.
 
 **Backup location.** Before every swap the data folder (the folder of
 `DATABASE_PATH`: SQLite database, cookies, settings) is written to
