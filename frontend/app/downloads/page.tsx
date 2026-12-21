@@ -37,7 +37,6 @@ function useJobStream(): State {
         const initial = await api.getJobs();
         if (!cancelled) dispatch({ type: "init", jobs: initial });
       } catch {
-        /* ignore */
       }
 
       es = new EventSource("/api/jobs/stream");
@@ -46,7 +45,6 @@ function useJobStream(): State {
           const job: Job = JSON.parse(e.data);
           dispatch({ type: "upsert", job });
         } catch {
-          /* ignore malformed */
         }
       };
     })();

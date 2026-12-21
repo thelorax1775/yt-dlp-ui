@@ -1,10 +1,3 @@
-"""Self-update: version check against GitHub and the update job.
-
-Nothing here takes a ref, path or command from a request. The target is
-always a 40-character commit SHA that this module reads from GitHub itself,
-and every program is started with a fixed argument list (never a shell).
-"""
-
 import asyncio
 import hmac
 import json
@@ -31,22 +24,17 @@ STEP_TIMEOUT = 1800
 MAX_LOG_LINES = 400
 CHECK_CACHE_SECONDS = 600
 
-# Tests replace this to avoid the network.
 _transport: httpx.AsyncBaseTransport | None = None
 
-# Lock to prevent concurrent start_update calls during the "starting" phase
 _start_update_lock = asyncio.Lock()
 
-# Cache for latest_version()
 _cache_latest_version: dict | None = None
 _cache_latest_version_time: float = 0.0
 
-# Cache for _relation() - keyed on (installed, latest_sha)
 _cache_relation: dict[tuple[str, str], tuple[str, float]] = {}
 
 
 def _cache_clear() -> None:
-    """Clear the latest_version and relation caches. For tests."""
     global _cache_latest_version, _cache_latest_version_time, _cache_relation
     _cache_latest_version = None
     _cache_latest_version_time = 0.0
@@ -54,7 +42,6 @@ def _cache_clear() -> None:
 
 
 def _is_rate_limit_response(r: httpx.Response) -> bool:
-    """Check if response indicates GitHub rate limit exceeded."""
     if r.status_code == 429:
         return True
     if r.status_code == 403:
@@ -79,7 +66,6 @@ def admin_token() -> str | None:
 
 
 def check_admin(supplied: str | None) -> bool:
-    """True only when an admin token is configured and ``supplied`` matches."""
     expected = admin_token()
     if not expected or not supplied:
         return False
@@ -87,7 +73,6 @@ def check_admin(supplied: str | None) -> bool:
 
 
 def installed_version() -> str:
-    """Commit SHA baked in at build time (APP_VERSION), else the checkout's HEAD."""
     baked = (os.environ.get("APP_VERSION") or "").strip()
     if baked and baked != "unknown":
         return baked
@@ -98,12 +83,10 @@ def installed_version() -> str:
             ref = head[5:]
             if ".." in ref:
                 return "unknown"
-            # Try loose ref first
             loose_ref = git / ref
             if loose_ref.exists():
                 head = loose_ref.read_text().strip()
             else:
-                # Fall back to packed-refs
                 head = _read_packed_ref(git, ref)
         return head if _SHA.match(head) else "unknown"
     except OSError:
@@ -111,7 +94,6 @@ def installed_version() -> str:
 
 
 def _read_packed_ref(git: Path, ref: str) -> str:
-    """Read a ref from .git/packed-refs. Returns empty string if not found."""
     packed = git / "packed-refs"
     if not packed.exists():
         return ""
@@ -120,7 +102,6 @@ def _read_packed_ref(git: Path, ref: str) -> str:
             line = line.strip()
             if not line or line.startswith("#") or line.startswith("^"):
                 continue
-            # Format: <sha> <refname>
             parts = line.split(" ", 1)
             if len(parts) == 2 and parts[1] == ref:
                 return parts[0]
@@ -130,11 +111,6 @@ def _read_packed_ref(git: Path, ref: str) -> str:
 
 
 def compare_versions(installed: str, latest: str) -> str:
-    """'older', 'equal', 'newer' or 'unknown' (installed relative to latest).
-
-    Understands release tags (1.2.3 / v1.2.3) and commit SHAs. Two different
-    SHAs cannot be ordered without the repository history: 'unknown'.
-    """
     a, b = _SEMVER.match(installed.strip()), _SEMVER.match(latest.strip())
     if a and b:
         x, y = tuple(map(int, a.groups())), tuple(map(int, b.groups()))
@@ -155,12 +131,10 @@ async def _get(path: str):
 
 
 async def latest_version() -> dict:
-    """Newest release (tag + commit) or, with no releases, the default branch head."""
     global _cache_latest_version, _cache_latest_version_time
     if not _REPO_RE.match(REPO):
         raise ValueError("UPDATE_REPO is not owner/name")
 
-    # Check cache
     now = time.monotonic()
     if _cache_latest_version is not None and (now - _cache_latest_version_time) < CHECK_CACHE_SECONDS:
         return _cache_latest_version
@@ -169,13 +143,11 @@ async def latest_version() -> dict:
 
 
 async def _latest_version_fresh() -> dict:
-    """Latest version without using cache. Used by check(fresh=True)."""
     global _cache_latest_version, _cache_latest_version_time
     if not _REPO_RE.match(REPO):
         raise ValueError("UPDATE_REPO is not owner/name")
 
     r = await _get(f"/repos/{REPO}/releases/latest")
-    # Check for rate limit on any response FIRST
     if _is_rate_limit_response(r):
         raise LookupError("rate_limit")
     if r.status_code == 200:
@@ -185,7 +157,6 @@ async def _latest_version_fresh() -> dict:
             raise LookupError("rate_limit")
         if c.status_code == 200 and _SHA.match(str(c.json().get("sha", ""))):
             result = {"kind": "release", "label": tag, "sha": c.json()["sha"]}
-            # Cache successful result
             _cache_latest_version = result
             _cache_latest_version_time = time.monotonic()
             return result
@@ -199,7 +170,6 @@ async def _latest_version_fresh() -> dict:
         if c.status_code == 200 and _SHA.match(str(c.json().get("sha", ""))):
             sha = c.json()["sha"]
             result = {"kind": "branch", "label": sha[:7], "sha": sha}
-            # Cache successful result
             _cache_latest_version = result
             _cache_latest_version_time = time.monotonic()
             return result
@@ -209,14 +179,12 @@ async def _latest_version_fresh() -> dict:
 
 
 async def _relation(installed: str, latest_sha: str) -> str:
-    """Installed commit relative to the newest one, using local rules then GitHub."""
     quick = compare_versions(installed, latest_sha)
     if quick != "unknown":
         return quick
     if not _SHA.match(installed):
         return "unknown"
 
-    # Check relation cache
     now = time.monotonic()
     cache_key = (installed, latest_sha)
     if cache_key in _cache_relation:
@@ -233,7 +201,6 @@ async def _relation(installed: str, latest_sha: str) -> str:
         r.json().get("status"), "unknown"
     )
 
-    # Cache successful result
     _cache_relation[cache_key] = (result, time.monotonic())
     return result
 
@@ -305,9 +272,6 @@ async def check(fresh: bool = False) -> dict:
     return out
 
 
-# ---- the update job ----
-
-
 class StepFailed(Exception):
     pass
 
@@ -345,7 +309,6 @@ def get_job() -> dict | None:
 
 
 def resolve_after_restart() -> None:
-    """On startup: a job left 'restarting' succeeded iff we now run its target."""
     job = get_job()
     if job and job.get("status") in ("running", "restarting"):
         if job.get("status") == "restarting" and installed_version() == job.get("target"):
@@ -361,9 +324,6 @@ async def _run(argv: list[str], cwd: Path, extra_env: dict | None = None) -> str
     if argv[0] == "git":
         argv = ["git", "-c", f"safe.directory={cwd}", *argv[1:]]
     _log("$ " + " ".join(argv))
-    # Secrets are dropped from the inherited environment; only a step that
-    # needs them (the compose steps) gets them, through extra_env. Values in
-    # extra_env are never logged: _log above only sees argv.
     env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "UPDATE_ADMIN_TOKEN")}
     env.update(extra_env or {})
     try:
@@ -390,13 +350,6 @@ _COMPOSE_FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
 
 def compose_files(d: Path) -> list[Path]:
-    """The compose files this stack was started with, in order.
-
-    Read from UPDATE_COMPOSE_FILES (comma-separated names inside the checkout;
-    docker-compose.update.yml sets it), else docker-compose.yml plus the
-    updater override. Only the operator's environment decides: never a request.
-    Plain file names only, no paths, so nothing can point outside the checkout.
-    """
     raw = os.environ.get("UPDATE_COMPOSE_FILES", "").strip()
     names = [n.strip() for n in raw.split(",") if n.strip()] if raw else list(DEFAULT_COMPOSE_FILES)
     for n in names:
@@ -406,10 +359,6 @@ def compose_files(d: Path) -> list[Path]:
 
 
 def _compose_env(d: Path, sha: str) -> dict:
-    """Values the compose files interpolate (`${APP_DIR:?}`, `${UPDATE_ADMIN_TOKEN:?}`).
-
-    Handed to the child through its environment, never through argv or the log.
-    """
     env = {"APP_VERSION": sha, "APP_DIR": str(d)}
     for k in ("UPDATE_ADMIN_TOKEN", "GITHUB_TOKEN"):
         if os.environ.get(k):
@@ -425,7 +374,6 @@ def _compose_argv(d: Path) -> list[str]:
 
 
 def _build_steps(m: str, d: Path, sha: str) -> list[tuple[list[str], dict]]:
-    """Steps that prepare the new version without touching the running one."""
     if m == "docker":
         return [(["docker", *_compose_argv(d), "build"], _compose_env(d, sha))]
     return [
@@ -437,12 +385,6 @@ def _build_steps(m: str, d: Path, sha: str) -> list[tuple[list[str], dict]]:
 
 def _apply_steps(m: str, d: Path, sha: str) -> list[tuple[list[str], dict]]:
     if m == "docker":
-        # `up -d` replaces this very container, which would kill the command
-        # half way. A detached helper container (docker CLI image) outlives it.
-        # The app folder is mounted at the same path the host uses.
-        # Same compose files as the running stack, so the updater override
-        # survives. `-e NAME` without a value copies it from the docker
-        # client's environment, so secrets never appear in argv or the log.
         env = _compose_env(d, sha)
         passed = []
         for k in env:
@@ -459,7 +401,6 @@ def _apply_steps(m: str, d: Path, sha: str) -> list[tuple[list[str], dict]]:
                 env,
             )
         ]
-    # Frontend first, backend last: restarting the backend ends this job's process.
     return [(["systemctl", "restart", u], {}) for u in SYSTEMD_UNITS[::-1]]
 
 
@@ -487,7 +428,7 @@ async def _job_main(target: str) -> None:
         if prev:
             await _rollback(m, d, prev)
         _save()
-    except Exception as e:  # never leave the job 'running'
+    except Exception as e:
         _job["status"], _job["error"] = "failed", f"unexpected error ({type(e).__name__})"
         _log(f"FAILED: {_job['error']}")
         if prev:
@@ -500,7 +441,6 @@ async def _job_main(target: str) -> None:
 
 
 async def _rollback(m: str | None, d: Path, prev: str) -> None:
-    """Return the checkout to the old commit; the old version never stopped."""
     _log(f"Rolling back to {prev[:7]}; the old version keeps running.")
     try:
         await _run(["git", "checkout", "--quiet", "--detach", prev], d)
@@ -512,25 +452,17 @@ async def _rollback(m: str | None, d: Path, prev: str) -> None:
 
 
 async def start_update() -> dict:
-    """Start the job. Raises RuntimeError (busy / not configured) or the check's errors."""
     global _job, _task
     if not mode():
         raise RuntimeError("not_configured")
 
-    # Fast-path: if another caller is already in the critical section (between
-    # the busy check and the GitHub requests), reject immediately with 409.
-    # This also avoids the "Lock is bound to a different event loop" error that
-    # can happen when tests run in separate asyncio.run() loops.
     if _start_update_lock.locked():
         raise RuntimeError("busy")
 
-    # Use a lock to prevent two concurrent callers from both passing the busy check
-    # while the first is still awaiting check().
     async with _start_update_lock:
         cur = get_job()
         if cur and cur["status"] in ("running", "restarting") and _task and not _task.done():
             raise RuntimeError("busy")
-        # Use check(fresh=True) to bypass cache and get fresh GitHub data
         info = await check(fresh=True)
         if info["state"] == "unreachable" or not info["latest"]:
             raise ConnectionError(info["message"])

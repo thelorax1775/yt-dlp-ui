@@ -24,8 +24,6 @@ _FOLDER_FIELDS = {
     "audio_download_folder": "Audio download folder",
 }
 
-# yt-dlp version per binary path, resolved once per process (the entrypoint
-# updates yt-dlp at container start, so it can't change mid-run).
 _version_cache: dict[str, str | None] = {}
 
 
@@ -81,17 +79,13 @@ async def update_settings(update: SettingsUpdate):
 
         data = update.model_dump(exclude_unset=True)
 
-        # Check the values that decide which files and programs the app
-        # touches before anything is stored or written. A value equal to the
-        # stored one is not a change and is left alone, so the settings page
-        # (which posts every field) keeps working on an older setup.
         try:
             for field, label in _FOLDER_FIELDS.items():
                 if data.get(field) is None:
                     continue
                 value = data[field].strip()
                 if field == "audio_download_folder" and not value:
-                    continue  # "" clears it, handled below
+                    continue
                 if value != getattr(row, field):
                     value = validate_folder(value, label)
                 data[field] = value
@@ -113,8 +107,6 @@ async def update_settings(update: SettingsUpdate):
         except SettingsError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-        # Cookie fields support "clear" via empty string, which the generic
-        # not-None loop below cannot express.
         if "cookies_content" in data:
             content = (data.pop("cookies_content") or "").strip()
             if content:
@@ -134,8 +126,6 @@ async def update_settings(update: SettingsUpdate):
         if "cookies_file_path" in data:
             path = (data.pop("cookies_file_path") or "").strip()
             row.cookies_file_path = path or None
-        # Same "" = clear handling: an empty audio folder means "use the
-        # default download folder", not a literal empty path.
         if "audio_download_folder" in data:
             folder = (data.pop("audio_download_folder") or "").strip()
             row.audio_download_folder = folder or None

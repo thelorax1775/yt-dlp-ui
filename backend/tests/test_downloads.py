@@ -1,8 +1,3 @@
-"""Download manager: progress parsing, yt-dlp argument building, job flow.
-
-yt-dlp is never run; see FakeSubprocess in conftest.py.
-"""
-
 import os
 from types import SimpleNamespace
 
@@ -24,9 +19,6 @@ def make_settings(**overrides):
 
 def option_value(args: list[str], flag: str) -> str:
     return args[args.index(flag) + 1]
-
-
-# ---- progress lines ----
 
 
 @pytest.mark.parametrize(
@@ -60,7 +52,6 @@ def test_other_output_is_not_mistaken_for_progress(backend, line):
 
 
 def test_progress_with_unknown_speed_is_parsed(backend, client, downloads_dir, wait_for_job):
-    # yt-dlp's _speed_str is " Unknown B/s" (two words) before a speed is known.
     line = "PROGRESS downloading   5.0% Unknown B/s Unknown"
     match = backend.download_manager.PROGRESS_RE.match(line)
 
@@ -79,9 +70,6 @@ def test_progress_with_unknown_speed_is_parsed(backend, client, downloads_dir, w
 def test_progress_with_na_percent_keeps_previous_progress(
     backend, client, downloads_dir, wait_for_job
 ):
-    # An unknown total size (HLS/live) is reported as "N/A%".
-    # First line has different speed/ETA so we can tell whether the N/A
-    # line was parsed (updates speed/ETA) or skipped (keeps old values).
     backend.subprocess.download_lines = [
         "PROGRESS downloading  42.0% 3.00MiB/s 00:20",
         "PROGRESS downloading  N/A% 1.00MiB/s 00:10",
@@ -100,9 +88,6 @@ def test_final_path_line_is_parsed(backend):
 
     assert match is not None
     assert match.group(1) == "/downloads/My Clip [x].mp4"
-
-
-# ---- yt-dlp argument list ----
 
 
 def build_args(backend, format_id, **settings):
@@ -225,9 +210,6 @@ def test_build_args_uses_managed_cookies_file_when_present(backend):
     assert option_value(args, "--cookies") == str(managed)
 
 
-# ---- API ----
-
-
 @pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.invalid/x", "--exec=id", ""])
 def test_download_rejects_urls_that_are_not_http(client, backend, url):
     response = client.post("/api/download", json={"url": url})
@@ -268,7 +250,6 @@ def test_successful_download_is_tracked_and_recorded_in_history(
     assert job["file_path"] == final_path
     assert job["error"] is None
 
-    # Exactly one download command, for this URL, into the configured folder.
     (argv,) = backend.subprocess.download_calls()
     assert argv[0] == "yt-dlp"
     assert argv[-1] == url
@@ -317,7 +298,6 @@ def test_failed_job_error_has_no_progress_noise(
 def test_audio_job_is_written_to_the_audio_folder_and_video_job_to_the_download_folder(
     client, backend, downloads_dir, wait_for_download
 ):
-    # Not created up front: the job has to create its own target folder.
     audio_dir = backend.tmp_path / "music"
     response = client.post("/api/settings", json={"audio_download_folder": str(audio_dir)})
     assert response.status_code == 200, response.text

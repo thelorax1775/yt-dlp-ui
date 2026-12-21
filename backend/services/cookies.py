@@ -5,23 +5,12 @@ from models.database import DATA_DIR, AsyncSessionLocal, SettingsModel
 
 logger = logging.getLogger(__name__)
 
-# Managed cookies file, materialized from settings.cookies_content. It is only
-# (re)written when the user saves new cookies or when it is missing at startup:
-# yt-dlp rotates cookies and writes them back into this file, and overwriting
-# it from the stored copy on every run would invalidate the rotated session.
 COOKIES_PATH = os.path.join(DATA_DIR, "cookies.txt")
 
-# Previously pinned to player_client=tv here, on the reasoning that YouTube's
-# default client chain includes clients that 403 the media URL when cookies
-# are attached. As of 2026-09-04 the tv client itself fails every request
-# ("The page needs to be reloaded" — confirmed via direct yt-dlp runs), while
-# yt-dlp's default client selection succeeds with the same cookies file. If
-# 403s with cookies come back, re-pin here rather than reintroducing tv blind.
 _COOKIE_CLIENT_ARGS: list[str] = []
 
 
 def validate_cookies_content(content: str) -> bool:
-    """Accept anything that plausibly is Netscape cookies.txt format."""
     stripped = content.strip()
     if stripped.startswith("# Netscape") or stripped.startswith("# HTTP Cookie File"):
         return True
@@ -47,7 +36,6 @@ def clear_cookies_file() -> None:
 
 
 def resolve_cookies_args(settings: SettingsModel | None) -> list[str]:
-    """Extra yt-dlp args enabling cookie auth, or [] when not configured."""
     if settings is not None:
         explicit = (settings.cookies_file_path or "").strip()
         if explicit:
@@ -58,7 +46,6 @@ def resolve_cookies_args(settings: SettingsModel | None) -> list[str]:
 
 
 async def ensure_cookies_file() -> None:
-    """Re-materialize the managed cookies file from the DB if it is missing."""
     if os.path.exists(COOKIES_PATH):
         return
     async with AsyncSessionLocal() as session:

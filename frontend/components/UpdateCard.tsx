@@ -45,14 +45,12 @@ export function UpdateCard() {
       try {
         setJob((await api.getUpdateStatus()).job);
       } catch {
-        /* status is optional */
       }
     })();
   }, [refresh]);
 
   const active = job?.status === "running" || job?.status === "restarting";
 
-  // Poll the job. While the backend restarts the request fails; keep trying.
   useEffect(() => {
     if (!active) return;
     timer.current = setInterval(async () => {
@@ -63,7 +61,6 @@ export function UpdateCard() {
           refresh();
         }
       } catch {
-        /* backend restarting */
       }
     }, 2000);
     return () => {

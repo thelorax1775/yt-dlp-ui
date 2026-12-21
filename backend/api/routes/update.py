@@ -17,8 +17,6 @@ async def update_status():
 
 @router.post("/update", status_code=202)
 async def update_start(x_admin_token: str | None = Header(default=None)):
-    # No login in this app: an admin token from the environment gates the
-    # update. The custom header also makes a browser preflight other sites fail.
     if not updater.admin_token():
         raise HTTPException(403, "Updating is disabled: set UPDATE_ADMIN_TOKEN on the backend.")
     if not updater.check_admin(x_admin_token):

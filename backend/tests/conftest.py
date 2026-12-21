@@ -1,19 +1,3 @@
-"""Shared fixtures for the backend tests.
-
-Rules these fixtures enforce for every test:
-
-* The database, download folder, cookies file and SMB credentials directory
-  all live under pytest's ``tmp_path``. Nothing is written outside it.
-* No real program is ever started. ``asyncio.create_subprocess_exec`` is
-  replaced by :class:`FakeSubprocess`, which records the argument list and
-  plays back canned output for ``yt-dlp``, ``mount`` and ``umount``.
-* No network. Outgoing ``connect`` calls on IP sockets raise.
-
-The backend reads ``DATABASE_PATH`` and builds its engine and the download
-manager singleton at import time, so each test gets a freshly imported copy of
-the application modules.
-"""
-
 import asyncio
 import json
 import socket
@@ -26,8 +10,6 @@ import pytest
 
 APP_PACKAGES = ("main", "api", "models", "services")
 
-# The real function, kept for the one test that must prove a refused program
-# was never started (see ``real_program`` below).
 REAL_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
 
 
@@ -44,7 +26,6 @@ class FakeStream:
         ]
 
     async def readline(self) -> bytes:
-        # Yield to the loop like a real pipe would.
         await asyncio.sleep(0)
         return self._lines.pop(0) if self._lines else b""
 
@@ -73,11 +54,6 @@ class FakeProcess:
 
 
 class FakeSubprocess:
-    """Stand-in for ``asyncio.create_subprocess_exec``.
-
-    ``calls`` holds every argument list the application tried to run.
-    """
-
     version = "2099.01.01"
 
     def __init__(self):
@@ -126,12 +102,6 @@ def no_network(monkeypatch):
 
 @pytest.fixture
 def backend(tmp_path, monkeypatch, request):
-    """Freshly imported application modules bound to a temp database.
-
-    The app is imported but not started; use ``client`` for HTTP tests.
-    ``@pytest.mark.cors_origins("https://a.example,...")`` sets CORS_ORIGINS
-    for the import; without the marker the variable is unset.
-    """
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     db_path = data_dir / "test.db"
@@ -173,13 +143,6 @@ def backend(tmp_path, monkeypatch, request):
 
 @pytest.fixture
 def real_program(backend, monkeypatch):
-    """Let ONE program, a script the test wrote under tmp_path, really run.
-
-    Returns a function taking that script's path. Every other program still
-    goes to the fake. This is what makes "the script was never executed"
-    checkable: without the fix the script runs and leaves its marker file.
-    """
-
     def allow(path) -> None:
         path = str(path)
         assert path.startswith(str(backend.tmp_path) + "/")
@@ -197,18 +160,15 @@ def real_program(backend, monkeypatch):
 
 @pytest.fixture
 def client(backend):
-    """HTTP client with the app started (lifespan run, download workers up)."""
     from fastapi.testclient import TestClient
 
     with TestClient(backend.app) as test_client:
         yield test_client
-        # Close pooled connections on the loop that opened them.
         test_client.portal.call(backend.database.engine.dispose)
 
 
 @pytest.fixture
 def downloads_dir(backend, client):
-    """A temp download folder, configured through the settings API."""
     folder = backend.tmp_path / "downloads"
     folder.mkdir()
     response = client.post("/api/settings", json={"download_folder": str(folder)})
@@ -218,8 +178,6 @@ def downloads_dir(backend, client):
 
 @pytest.fixture
 def db(backend):
-    """Run a statement against the temp database (after the app created it)."""
-
     def execute(sql: str, params=()):
         with sqlite3.connect(backend.db_path) as conn:
             return conn.execute(sql, params).fetchall()
@@ -245,13 +203,6 @@ def wait_for_job(client):
 
 @pytest.fixture
 def wait_for_download(client, wait_for_job):
-    """Wait for a job to finish and for its history row to be written.
-
-    A job reports ``finished`` a moment before the worker has saved it. A test
-    that ends inside that gap shuts the app down while the worker is still
-    writing to the database, which can hang the shutdown.
-    """
-
     def wait(job_id: str, timeout: float = 5.0):
         job = wait_for_job(job_id, statuses=("finished",), timeout=timeout)
         deadline = time.monotonic() + timeout

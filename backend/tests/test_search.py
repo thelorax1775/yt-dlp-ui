@@ -82,7 +82,6 @@ class TestParseFlatEntries:
         assert rows[0]["url"] == "https://youtu.be/abc123"
 
     def test_url_fallback_when_url_is_not_http(self):
-        # --flat-playlist sometimes puts the bare id in "url"
         raw = {"entries": [{"id": "abc123", "url": "abc123", "title": "t"}]}
         rows = parse_flat_entries(raw)
         assert rows[0]["url"] == "https://www.youtube.com/watch?v=abc123"

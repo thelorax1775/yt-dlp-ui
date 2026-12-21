@@ -1,5 +1,3 @@
-"""File manager: every path must stay inside the download folder."""
-
 import os
 
 import pytest
@@ -7,7 +5,6 @@ import pytest
 
 @pytest.fixture
 def tree(downloads_dir):
-    """downloads/ with a few entries, plus a sibling folder that is off limits."""
     (downloads_dir / "clip.mp4").write_bytes(b"video-bytes")
     (downloads_dir / "Music").mkdir()
     (downloads_dir / "Music" / "song.mp3").write_bytes(b"audio")
@@ -15,9 +12,6 @@ def tree(downloads_dir):
     outside.mkdir()
     (outside / "secret.txt").write_text("do not serve")
     return downloads_dir
-
-
-# ---- _safe_join (the guard itself) ----
 
 
 def test_safe_join_accepts_paths_inside_root(backend, tmp_path):
@@ -45,7 +39,6 @@ def test_safe_join_never_returns_an_absolute_path_outside_root(backend, tmp_path
     root.mkdir()
     root_real = os.path.realpath(root)
 
-    # Either refusing or confining the path is acceptable; escaping is not.
     try:
         resolved = backend.files_manager._safe_join(str(root), "/etc/passwd")
     except ValueError:
@@ -62,9 +55,6 @@ def test_safe_join_rejects_symlink_pointing_outside_root(backend, tmp_path):
 
     with pytest.raises(ValueError):
         backend.files_manager._safe_join(str(root), "escape/secret.txt")
-
-
-# ---- HTTP API ----
 
 
 def test_list_root_shows_folders_first(client, tree):
@@ -211,9 +201,6 @@ def test_mkdir_rejects_parent_outside_root(client, tree):
     assert not (tree.parent / "outside" / "new").exists()
 
 
-# ---- a file in a subfolder: the whole round trip ----
-
-
 def test_file_in_a_subfolder_can_be_listed_downloaded_and_deleted(client, tree):
     listed = client.get("/api/files", params={"path": "Music"})
     downloaded = client.get("/api/files/download", params={"path": "Music/song.mp3"})
@@ -256,9 +243,6 @@ def test_absolute_paths_never_reach_outside_the_root(client, tree):
     assert (outside / "secret.txt").read_text() == "do not serve"
 
 
-# ---- root folder "/" (subfolders used to be refused: "//" prefix bug) ----
-
-
 def test_safe_join_accepts_subfolders_when_the_root_is_the_filesystem_root(backend, tmp_path):
     (tmp_path / "sub").mkdir()
     expected = os.path.realpath(tmp_path / "sub")
@@ -270,8 +254,6 @@ def test_safe_join_accepts_subfolders_when_the_root_is_the_filesystem_root(backe
 def test_subfolder_listing_and_download_work_when_the_root_is_the_filesystem_root(
     client, backend, tmp_path, monkeypatch
 ):
-    # "/" can no longer be chosen in the settings, but an older setup may have
-    # it stored. Read-only requests, and only for a temp folder.
     folder = tmp_path / "under-root"
     folder.mkdir()
     (folder / "clip.mp4").write_bytes(b"video-bytes")
@@ -289,9 +271,6 @@ def test_subfolder_listing_and_download_work_when_the_root_is_the_filesystem_roo
     assert [e["path"] for e in listed.json()["entries"]] == [f"{rel}/clip.mp4"]
     assert downloaded.status_code == 200
     assert downloaded.content == b"video-bytes"
-
-
-# ---- symbolic links: delete and rename act on the link, not its target ----
 
 
 def test_delete_of_a_link_removes_the_link_and_keeps_its_target(client, tree):
@@ -322,17 +301,14 @@ def test_link_pointing_outside_is_listed_in_place_and_can_be_removed(client, tre
     (tree / "escape-dir").symlink_to(outside)
 
     entries = {e["name"]: e for e in client.get("/api/files").json()["entries"]}
-    # Listed where the link is, not where it leads.
     assert entries["escape.txt"]["path"] == "escape.txt"
     assert entries["escape-dir"]["path"] == "escape-dir"
 
-    # Following the link out of the root is still refused...
     assert client.get("/api/files/download", params={"path": "escape.txt"}).status_code == 400
     assert client.get("/api/files", params={"path": "escape-dir"}).status_code == 400
     through = client.delete("/api/files", params={"path": "escape-dir/secret.txt"})
     assert through.status_code == 400
 
-    # ...but the links themselves can be cleaned up, and the targets stay.
     assert client.delete("/api/files", params={"path": "escape.txt"}).status_code == 200
     assert client.delete("/api/files", params={"path": "escape-dir"}).status_code == 200
     assert not os.path.lexists(tree / "escape.txt")
@@ -374,9 +350,6 @@ def test_link_whose_target_is_gone_is_listed_and_can_be_deleted(client, tree):
     assert "dangling.mp4" in names
     assert response.status_code == 200
     assert not os.path.lexists(tree / "dangling.mp4")
-
-
-# ---- bad inputs get a clear 400/404, not a 500 or a silent success ----
 
 
 def test_list_missing_folder_is_404(client, tree):

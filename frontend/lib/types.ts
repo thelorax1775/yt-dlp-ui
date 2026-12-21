@@ -72,7 +72,6 @@ export interface Settings {
   ytdlp_version?: string | null;
 }
 
-// Cookie text is write-only: it can be sent in updates but is never returned.
 export interface SettingsUpdate extends Partial<Settings> {
   cookies_content?: string;
 }

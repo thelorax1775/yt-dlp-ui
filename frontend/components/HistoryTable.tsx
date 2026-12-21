@@ -32,7 +32,7 @@ export function HistoryTable({
 }) {
   return (
     <>
-      {/* Mobile: stacked cards */}
+      {}
       <div className="flex flex-col gap-3 md:hidden">
         {entries.map((e) => (
           <Card key={e.id} className="flex gap-3 p-3">
@@ -77,7 +77,7 @@ export function HistoryTable({
         ))}
       </div>
 
-      {/* Desktop: table */}
+      {}
       <Card className="hidden overflow-hidden md:block">
         <Table className="table-fixed">
           <TableHeader>

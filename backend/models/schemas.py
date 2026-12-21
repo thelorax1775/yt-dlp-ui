@@ -6,7 +6,6 @@ from services import share_guard
 
 
 def _whole(v):
-    """Coerce float with fractional part to int by truncating; pass through int/None."""
     return int(v) if isinstance(v, float) else v
 
 
@@ -14,12 +13,6 @@ WholeNumber = Annotated[int, BeforeValidator(_whole)]
 
 
 def _as_utc(v):
-    """Ensure a datetime is timezone-aware in UTC.
-    
-    - None is returned unchanged.
-    - Naive datetime is treated as UTC (tzinfo replaced with UTC).
-    - Aware datetime is converted to UTC.
-    """
     if v is None:
         return v
     if v.tzinfo is None:
@@ -51,7 +44,7 @@ class FormatInfo(BaseModel):
 
 class ResolutionOption(BaseModel):
     height: int
-    label: str  # e.g. "1080p"
+    label: str
     ext: Optional[str] = None
     filesize: Optional[WholeNumber] = None
 
@@ -106,35 +99,30 @@ class HistoryEntry(BaseModel):
 
 class SettingsResponse(BaseModel):
     download_folder: str
-    # empty = audio goes to download_folder like everything else
     audio_download_folder: Optional[str] = None
     audio_format: str
     concurrent_downloads: int
     ytdlp_path: str
     ffmpeg_path: str
-    # cookie text is write-only; only expose whether cookies are set up
     cookies_configured: bool = False
     cookies_file_path: Optional[str] = None
-    # informational: version reported by the configured yt-dlp binary
     ytdlp_version: Optional[str] = None
 
 
 class SettingsUpdate(BaseModel):
     download_folder: Optional[str] = None
-    # omitted = unchanged, "" = clear, non-empty = replace
     audio_download_folder: Optional[str] = None
     audio_format: Optional[str] = None
     concurrent_downloads: Optional[int] = Field(None, ge=1, le=10)
     ytdlp_path: Optional[str] = None
     ffmpeg_path: Optional[str] = None
-    # omitted = unchanged, "" = clear, non-empty = replace
     cookies_content: Optional[str] = None
     cookies_file_path: Optional[str] = None
 
 
 class ShareBase(BaseModel):
     name: str
-    type: str  # "smb" | "nfs"
+    type: str
     remote: str
     mount_point: str
     username: Optional[str] = None
@@ -196,7 +184,6 @@ class ShareResponse(BaseModel):
     options: Optional[str] = None
     auto_mount: bool = False
     mounted: bool = False
-    # password intentionally omitted from responses
 
 
 class MountResult(BaseModel):
@@ -206,21 +193,21 @@ class MountResult(BaseModel):
 
 class FileEntry(BaseModel):
     name: str
-    path: str  # path relative to the download root
+    path: str
     is_dir: bool
     size: Optional[int] = None
     modified: Optional[UtcDatetime] = None
 
 
 class FileListResponse(BaseModel):
-    root: str  # absolute download root
-    path: str  # current path relative to root ("" = root)
+    root: str
+    path: str
     entries: list[FileEntry] = []
 
 
 class RenameRequest(BaseModel):
-    path: str  # existing path relative to root
-    new_name: str  # new base name (no slashes)
+    path: str
+    new_name: str
 
     @field_validator("new_name")
     @classmethod
@@ -238,12 +225,12 @@ class SearchResult(BaseModel):
     uploader: Optional[str] = None
     channel_url: Optional[str] = None
     duration: Optional[WholeNumber] = None
-    upload_date: Optional[str] = None  # YYYY-MM-DD when known
+    upload_date: Optional[str] = None
     view_count: Optional[WholeNumber] = None
 
 
 class SearchResponse(BaseModel):
-    mode: str  # "search" | "channel"
+    mode: str
     query: Optional[str] = None
     channel: Optional[str] = None
     resolved_channel: Optional[dict] = None
@@ -251,7 +238,7 @@ class SearchResponse(BaseModel):
 
 
 class MkdirRequest(BaseModel):
-    path: str  # parent path relative to root
+    path: str
     name: str
 
     @field_validator("name")
