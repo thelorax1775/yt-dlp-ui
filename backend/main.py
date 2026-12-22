@@ -35,11 +35,6 @@ app = FastAPI(title="yt-dlp Web UI", version="0.1.0", lifespan=lifespan)
 
 
 def cors_origins(raw: str | None) -> list[str]:
-    """Origins from CORS_ORIGINS (comma separated). Empty means none.
-
-    A bare "*" is ignored: the API has no login, so letting every website
-    read its answers would hand the whole app to any page the user opens.
-    """
     origins: list[str] = []
     for item in (raw or "").split(","):
         origin = item.strip().rstrip("/")
@@ -52,9 +47,6 @@ def cors_origins(raw: str | None) -> list[str]:
     return origins
 
 
-# The bundled frontend calls the API through its own /api proxy (same origin),
-# so by default no other website is allowed to read API responses. Extra
-# origins are an explicit allow-list. Credentials stay disabled.
 _cors_origins = cors_origins(os.environ.get("CORS_ORIGINS"))
 if _cors_origins:
     app.add_middleware(
@@ -76,6 +68,4 @@ app.include_router(update.router, prefix="/api", tags=["update"])
 
 @app.get("/api/health")
 async def health():
-    # The version comes from the VERSION file (see services/version.py); if
-    # that file is missing the answer is "unknown", never a guess.
     return {"status": "ok", "version": read_version()}

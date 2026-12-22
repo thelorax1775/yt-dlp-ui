@@ -1,15 +1,3 @@
-"""Browse and manage files inside the configured download folder.
-
-All operations are confined to the download root. Every user-supplied path is
-resolved with `os.path.realpath` and checked to stay within the root, so `..`
-traversal and absolute paths cannot escape the download directory.
-
-Symbolic links: listing, downloading and creating folders follow links and
-refuse any that lead outside the root. Delete and rename act on the link
-itself (never on what it points to); only the folder the link sits in has to
-be inside the root.
-"""
-
 import os
 import shutil
 import stat as stat_module
@@ -29,7 +17,6 @@ async def get_root() -> str:
 
 
 def _safe_join(root: str, rel: str) -> str:
-    """Resolve `rel` under `root`; raise ValueError if it escapes root."""
     root_real = Path(os.path.realpath(root))
     rel = (rel or "").lstrip("/\\")
     target = Path(os.path.realpath(root_real / rel))
@@ -39,12 +26,6 @@ def _safe_join(root: str, rel: str) -> str:
 
 
 def _safe_entry(root: str, rel: str) -> str:
-    """Like `_safe_join`, but the last path component is not resolved.
-
-    The folder holding the entry is resolved and must be inside root; the
-    entry itself is returned as it is on disk, so a symbolic link stays a
-    link. Used by delete and rename, which must act on the link.
-    """
     rel = (rel or "").lstrip("/\\").rstrip("/")
     parent_rel, name = os.path.split(rel)
     if name in ("", ".", ".."):
@@ -53,14 +34,11 @@ def _safe_entry(root: str, rel: str) -> str:
 
 
 def _rel_path(root: str, target: str) -> str:
-    """Path of `target` relative to the root, without resolving `target`."""
     rel = os.path.relpath(target, os.path.realpath(root))
     return "" if rel == "." else rel.replace(os.sep, "/")
 
 
 def _entry(root: str, full: str) -> FileEntry:
-    """Describe one entry. A link is described by what it points to; a link
-    whose target is gone is still described, so it can be removed."""
     try:
         info = os.stat(full)
     except OSError:
@@ -80,8 +58,6 @@ async def list_dir(rel: str = "") -> FileListResponse:
     root_real = os.path.realpath(root)
     target = _safe_join(root, rel)
 
-    # A missing root is normal on a fresh install: show an empty folder.
-    # Any other missing path (or a path that is a file) is "not found".
     if target != root_real and not os.path.isdir(target):
         raise FileNotFoundError("Folder not found")
 
@@ -93,7 +69,6 @@ async def list_dir(rel: str = "") -> FileListResponse:
             except OSError:
                 continue
 
-    # directories first, then files
     entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
     return FileListResponse(
         root=root_real,
@@ -112,7 +87,6 @@ async def delete_path(rel: str) -> None:
     if os.path.isdir(target) and not os.path.islink(target):
         shutil.rmtree(target)
     else:
-        # Files and links (also links to folders): remove the entry only.
         os.remove(target)
 
 
@@ -126,7 +100,6 @@ async def rename_path(rel: str, new_name: str) -> FileEntry:
     separators = {os.sep, os.altsep or os.sep, "/", "\\"}
     if not new_name or new_name in (".", "..") or any(s in new_name for s in separators):
         raise ValueError("Invalid file name")
-    # Same (resolved, inside-root) folder, new name: cannot leave the root.
     dest = os.path.join(os.path.dirname(target), new_name)
     if os.path.lexists(dest):
         raise ValueError("A file with that name already exists")
@@ -147,7 +120,6 @@ async def make_dir(rel: str, name: str) -> FileEntry:
 
 
 async def resolve_for_download(rel: str) -> str:
-    """Return an absolute path to a file for serving, validated under root."""
     root = await get_root()
     target = _safe_join(root, rel)
     if not os.path.isfile(target):

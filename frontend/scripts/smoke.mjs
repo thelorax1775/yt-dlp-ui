@@ -1,13 +1,4 @@
 #!/usr/bin/env node
-// Smoke test for the production server (`npm run test:smoke`).
-//
-// Builds the app with BACKEND_URL pointed at a tiny fake backend, runs
-// `next start`, and checks that:
-//   1. GET /api/health through the frontend returns the fake backend's answer
-//      (the /api rewrite still works),
-//   2. the pages render,
-//   3. GET /_next/image?url=<remote> answers 400/404 and the server opens no
-//      connection to any non-loopback host (the image optimizer is off).
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
@@ -71,7 +62,6 @@ const env = {
 
 let child;
 try {
-  // BACKEND_URL is baked into the build, so build with the fake's address.
   const build = spawnSync(process.execPath, [nextBin, "build"], {
     cwd: root,
     env,
@@ -95,19 +85,16 @@ try {
   const base = `http://127.0.0.1:${frontPort}`;
   await waitFor(`${base}/`, child);
 
-  // 1. /api rewrite reaches the backend.
   const health = await fetch(`${base}/api/health`);
   assert.equal(health.status, 200, "/api/health status");
   assert.deepEqual(await health.json(), HEALTH, "/api/health body");
   assert.ok(backendHits.includes("/api/health"), "backend saw /api/health");
 
-  // 2. Pages render.
   for (const page of ["/", "/downloads", "/history", "/files", "/settings"]) {
     const res = await fetch(`${base}${page}`);
     assert.equal(res.status, 200, `${page} status`);
   }
 
-  // 3. The image optimizer is off and fetches nothing.
   const hitsBefore = backendHits.length;
   const remotes = [
     "https://example.com/",
@@ -122,7 +109,6 @@ try {
       `/_next/image for ${remote} answered ${res.status}, want 400 or 404`,
     );
   }
-  // Give a (wrongly) started upstream fetch time to show up.
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(backendHits.length, hitsBefore, "image endpoint fetched from the backend");
   const egress = existsSync(egressLog) ? readFileSync(egressLog, "utf8").trim() : "";

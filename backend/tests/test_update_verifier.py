@@ -1,9 +1,3 @@
-"""The verifier that outlives the swap: a new build that never starts is rolled back.
-
-Fakes only: the commands, the health probe and the clock are replaced; no
-docker, systemd or live host is touched.
-"""
-
 import asyncio
 import importlib.util
 import json
@@ -24,8 +18,6 @@ def load_verifier():
 
 
 class World:
-    """Fake host. The new build never starts: nothing answers until the old one is back."""
-
     def __init__(self, data_dir, new_starts=False, fail_on=None):
         self.data_dir, self.new_starts, self.fail_on = data_dir, new_starts, fail_on
         self.checked_out, self.cmds, self.clock = "swapped-new", [], 1000.0
@@ -46,7 +38,6 @@ class World:
 
 
 def arm(monkeypatch, env, world, ctx_extra=None):
-    """A swapped update with a real backup, as the app leaves it, and the verifier wired to the fake world."""
     from services import update_backup, update_contract as c
 
     monkeypatch.setenv("UPDATE_HEALTH_GRACE_SECONDS", "20")
@@ -75,18 +66,16 @@ def test_new_build_that_never_starts_is_rolled_back(env, monkeypatch):
 
     world = World(env.data_dir)
     V, spec, _ctx = arm(monkeypatch, env, world)
-    # the app that ran the job is gone: no resume(), nothing in this process finishes the job
     assert V.run(spec) == "rolled_back"
     assert world.checked_out == OLD
-    assert any("pip install" in t or "npm" in t for t in world.cmds)  # rebuilt
-    assert any("systemctl restart" in t for t in world.cmds)  # restarted
-    assert (env.data_dir / "notes.txt").read_text() == "original"  # data restored from the tar backup
+    assert any("pip install" in t or "npm" in t for t in world.cmds)
+    assert any("systemctl restart" in t for t in world.cmds)
+    assert (env.data_dir / "notes.txt").read_text() == "original"
     saved = json.loads((env.data_dir / "update-state.json").read_text())
     assert saved["current"] is None and saved["last_result"]["outcome"] == "rolled_back"
     lines = [json.loads(x) for x in (env.data_dir / "update-history.jsonl").read_text().splitlines()]
     assert lines[-1]["step"] == "finish" and lines[-1]["outcome"] == "rolled_back"
     assert any(x["step"] == "health" and x["outcome"] == "failed" for x in lines)
-    # the app reads the same files and agrees
     c._state = None
     assert c._load()["last_result"]["outcome"] == "rolled_back" and c._load()["state"] == "idle"
 
@@ -109,12 +98,12 @@ def test_healthy_new_build_is_left_alone(env, monkeypatch):
 
 def test_verifier_stands_down_when_the_old_build_never_stopped(env, monkeypatch):
     world = World(env.data_dir)
-    world.checked_out = OLD  # the swap did not take: the old build still answers as itself
+    world.checked_out = OLD
     V, spec, _ctx = arm(monkeypatch, env, world)
     spec["identify_argv"], spec["identify_prefix"] = ["inspect"], "APP_VERSION="
     monkeypatch.setattr(V, "run_cmd", lambda argv, cwd, e: f"X=1 APP_VERSION={OLD}")
     assert V.run(spec) == "handled_elsewhere"
-    assert (env.data_dir / "notes.txt").read_text() == "migrated by the new version"  # no restore
+    assert (env.data_dir / "notes.txt").read_text() == "migrated by the new version"
 
 
 def test_apply_starts_the_verifier_before_the_swap_without_a_secret_in_its_files(client, env, monkeypatch):
@@ -183,13 +172,13 @@ def test_app_stands_down_when_the_verifier_holds_the_rollback_lock(env, monkeypa
     from services import update_contract as c
 
     V, spec, ctx = arm(monkeypatch, env, World(env.data_dir))
-    V.Files(spec).claim_rollback()  # the verifier got there first
+    V.Files(spec).claim_rollback()
     cmds: list[str] = []
     _app_fails_health(monkeypatch, cmds)
     c._state = None
     asyncio.run(c._verify(ctx))
     assert cmds == []
-    assert (env.data_dir / "notes.txt").read_text() == "migrated by the new version"  # no second restore
+    assert (env.data_dir / "notes.txt").read_text() == "migrated by the new version"
 
 
 def test_app_does_not_overwrite_a_result_the_verifier_already_wrote(env, monkeypatch):
@@ -200,7 +189,6 @@ def test_app_does_not_overwrite_a_result_the_verifier_already_wrote(env, monkeyp
     assert V.run(spec) == "rolled_back"
     cmds: list[str] = []
     _app_fails_health(monkeypatch, cmds)
-    # the app still holds the stale in-memory "swapped" record
     c._state = {"state": "updating", "current": dict(ctx), "last_result": None}
     asyncio.run(c._verify(ctx))
     assert cmds == []
@@ -215,7 +203,7 @@ def test_app_healthy_late_does_not_finish_ok_over_a_verifier_rollback(env, monke
     V, spec, ctx = arm(monkeypatch, env, World(env.data_dir))
     f = V.Files(spec)
     f.claim_rollback()
-    f.set_phase("rolling_back")  # the verifier's window ran out first
+    f.set_phase("rolling_back")
 
     async def yes(expected):
         return True
@@ -249,7 +237,7 @@ def test_app_rolls_back_alone_when_no_verifier_is_running(env, monkeypatch):
 
     monkeypatch.setattr(c, "health_pass", hp)
     c._state = None
-    c._load()["current"] = ctx  # as in the app: ctx is the state's own record
+    c._load()["current"] = ctx
     asyncio.run(c._verify(ctx))
     assert any("checkout" in t for t in cmds)
     assert json.loads((env.data_dir / "update-state.json").read_text())["last_result"]["outcome"] == "rolled_back"

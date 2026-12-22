@@ -1,16 +1,3 @@
-"""STANDARD Part B update contract on top of the git-build updater.
-
-``GET /api/update/status`` (B1), ``POST /api/update/apply`` (B2), the step
-order of B3, the data backup of B4 (see update_backup.py), the health probe of
-B5, automatic rollback of B6 and the history log of B7.
-
-The apply job reuses the commands of services/updater.py (git, docker compose
-or systemctl, always a fixed argument list). Because the swap replaces this
-very process, the job saves its phase to ``<data>/update-state.json`` before
-the swap; ``resume()`` runs on startup and finishes the verification (and the
-rollback) in the new process.
-"""
-
 import asyncio
 import base64
 import hmac
@@ -41,15 +28,12 @@ MAX_GRACE = 600
 HISTORY_FILE = "update-history.jsonl"
 STATE_FILE = "update-state.json"
 VERIFIER_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "update_verifier.py"
-VERIFIER_BUDGET = 3600  # extra time the outside verifier gets for a rollback before the job is called stale
+VERIFIER_BUDGET = 3600
 DOCKER_CONTAINER = "ytdlp-backend"
 SECRET_ENV = ("UPDATE_ADMIN_TOKEN", "GITHUB_TOKEN")
 
 _state: dict | None = None
 _remote_versions: dict[str, str | None] = {}
-
-
-# ---- time and probing (tests replace these) ----
 
 
 def _now() -> float:
@@ -65,7 +49,6 @@ def health_probe_url() -> str:
 
 
 async def probe_health() -> tuple[bool, str | None]:
-    """One probe of the health URL: (answered 2xx, version it reports)."""
     try:
         async with httpx.AsyncClient(timeout=5) as c:
             r = await c.get(health_probe_url())
@@ -89,7 +72,6 @@ def grace_seconds() -> int:
 
 
 async def health_pass(expected_version: str | None) -> bool:
-    """B5: 3 consecutive successes, 5 s apart, within the grace window."""
     deadline = _now() + grace_seconds()
     streak = 0
     while True:
@@ -103,9 +85,6 @@ async def health_pass(expected_version: str | None) -> bool:
         if _now() + PROBE_INTERVAL > deadline:
             return False
         await _sleep(PROBE_INTERVAL)
-
-
-# ---- auth ----
 
 
 def _tokens() -> list[str]:
@@ -134,7 +113,6 @@ def check_token(authorization: str | None, x_admin_token: str | None) -> bool:
     ok = False
     for want in _tokens():
         for got in supplied:
-            # no short-circuit: every comparison runs
             ok |= hmac.compare_digest(want.encode(), got.encode())
     return ok
 
@@ -143,9 +121,6 @@ def _redact(text: str) -> str:
     for t in _tokens():
         text = text.replace(t, "***")
     return text
-
-
-# ---- state, history ----
 
 
 def _stamp(ts: float | None = None) -> str:
@@ -235,11 +210,7 @@ def _next_id() -> str:
     return f"{prefix}{n + 1}"
 
 
-# ---- B1 status ----
-
-
 async def remote_version(sha: str) -> str | None:
-    """The VERSION file of a commit on GitHub, or None."""
     if sha in _remote_versions:
         return _remote_versions[sha]
     version = None
@@ -296,15 +267,11 @@ async def status(refresh: bool = False) -> dict:
         backup={"kind": "tar", "location": str(backup.backup_dir()), "last_ok": backup.last_ok()},
         health_url=HEALTH_PATH,
         last_result=st["last_result"],
-        # during an update: is the rollback safety net that outlives the swap on?
         verifier=({"on": bool(st["current"].get("verifier")), "unit": st["current"].get("verifier")} if st["current"] else None),
     )
     if info["state"] == "unreachable":
         out["check_error"] = info["message"]
     return out
-
-
-# ---- B2 apply ----
 
 
 class ApplyError(Exception):
@@ -324,7 +291,6 @@ def _matches(target: str, latest: dict, version: str | None) -> bool:
 
 
 async def start_apply(dry_run: bool, target_version: str | None) -> dict:
-    """Validate, then start the job. Raises ApplyError (409, 412, 400, 502)."""
     if updater._start_update_lock.locked():
         raise ApplyError(409, "busy", "An update is already running.")
     async with updater._start_update_lock:
@@ -380,20 +346,10 @@ def _set_phase(ctx: dict, phase: str) -> None:
 
 
 def stale_after(ctx: dict | None = None) -> int:
-    """Seconds after a swap when nobody has finished the job: grace twice, plus a minute.
-
-    A job with an outside verifier gets its rollback time on top.
-    """
     return 2 * grace_seconds() + 60 + (VERIFIER_BUDGET if ctx and ctx.get("verifier") else 0)
 
 
 def expire_stale() -> bool:
-    """End a job that was swapped but that no process is finishing.
-
-    The swap replaces the process that runs the job, and only the NEW build
-    can finish it (resume()). If that build never starts, nothing rolls back;
-    an operator restarting any version later must not see 'updating' forever.
-    """
     st = _load()
     ctx = st["current"]
     if not ctx or st["state"] not in ("updating", "rolling_back"):
@@ -421,7 +377,6 @@ def _STALE_MSG(ctx: dict) -> str:
 
 
 def _disk_current(ctx: dict) -> dict | None:
-    """This update's record as the state file has it now (another process may have moved it)."""
     try:
         cur = json.loads(_paths()[0].read_text()).get("current")
     except (OSError, ValueError):
@@ -434,7 +389,6 @@ def _lock_path(ctx: dict) -> Path:
 
 
 def _claim_rollback(ctx: dict) -> bool:
-    """Take the lock the update verifier uses, so only one process rolls this update back."""
     cur = _disk_current(ctx)
     if cur is None or cur.get("phase") in ("rolling_back", "rollback_swapped"):
         return False
@@ -443,12 +397,11 @@ def _claim_rollback(ctx: dict) -> bool:
     except FileExistsError:
         return False
     except OSError:
-        return True  # cannot lock (read-only dir?): behave as before rather than never roll back
+        return True
     return True
 
 
 def _stand_down(ctx: dict, what: str) -> None:
-    """The verifier owns this update now: adopt its state and touch nothing."""
     global _state
     _state = None
     st = _load()
@@ -463,7 +416,6 @@ def _stand_down(ctx: dict, what: str) -> None:
 
 
 def _moved_elsewhere(ctx: dict) -> bool:
-    """True when another process finished this update or moved its phase since we last set it."""
     if ctx.get("dry_run") or not _paths()[0].exists():
         return False
     cur = _disk_current(ctx)
@@ -515,7 +467,7 @@ async def _run_job(ctx: dict) -> None:
             await _dry_run(ctx)
         else:
             await _real(ctx)
-    except Exception as e:  # never leave the state 'updating'
+    except Exception as e:
         logger.exception("update job crashed")
         if ctx.get("phase") in ("swapped", "rollback_swapped"):
             _finish(ctx, "rollback_failed", f"unexpected error ({type(e).__name__})")
@@ -544,7 +496,6 @@ async def _dry_run(ctx: dict) -> None:
 async def _real(ctx: dict) -> None:
     m, d = updater.mode(), updater.app_dir()
     history_add(ctx, "start", "ok")
-    # 1. preflight
     try:
         backup.check_space()
     except backup.BackupError as e:
@@ -557,7 +508,6 @@ async def _real(ctx: dict) -> None:
         _finish(ctx, "preflight_failed", "the app is not healthy before the update; nothing was changed")
         return
     history_add(ctx, "preflight", "ok")
-    # 2. backup
     _set_phase(ctx, "backup")
     try:
         made = backup.create_backup(
@@ -570,7 +520,6 @@ async def _real(ctx: dict) -> None:
         return
     ctx["backup"] = made["path"]
     history_add(ctx, "backup", "ok", f"{made['label']} {made['size']} bytes sha256 {made['sha256'][:12]}")
-    # 3. fetch + build, nothing stopped yet
     _set_phase(ctx, "building")
     prev = None
     try:
@@ -595,8 +544,6 @@ async def _real(ctx: dict) -> None:
                 return
         _finish(ctx, "rolled_back", f"{e}; the old version was never stopped")
         return
-    # 4. start the verifier that outlives the swap, then swap (this process may
-    # be replaced here; resume() or the verifier finishes the job)
     try:
         await _launch_verifier(ctx, m, d)
     except (updater.StepFailed, OSError, KeyError) as e:
@@ -614,8 +561,6 @@ async def _real(ctx: dict) -> None:
         return
     history_add(ctx, "swap", "ok")
     if m == "docker":
-        # `up -d` runs in a detached helper: this container is still the OLD
-        # build for a while. Never judge the new build from the old process.
         await _await_replacement(ctx)
         return
     await _verify(ctx)
@@ -626,7 +571,6 @@ def _split_secrets(env: dict) -> tuple[dict, list[str]]:
 
 
 def verifier_spec(ctx: dict, m: str, d: Path) -> dict:
-    """Everything the standalone verifier needs. Holds no secret: those pass by name."""
     pass_env: list[str] = []
 
     def steps(items):
@@ -665,13 +609,6 @@ def backend_container() -> str:
 
 
 async def _launch_verifier(ctx: dict, m: str, d: Path) -> None:
-    """Start a detached verifier from THIS (old) checkout; it survives the swap.
-
-    systemd: a transient unit (``systemd-run``). docker: a helper container made
-    from the running (old) image that borrows its mounts. Either runs
-    scripts/update_verifier.py, a standard-library-only copy that needs none
-    of the new build. Raises StepFailed when it cannot be started.
-    """
     if not VERIFIER_SCRIPT.is_file():
         raise updater.StepFailed("the verifier script is missing")
     data = backup.data_dir()
@@ -709,7 +646,6 @@ async def _launch_verifier(ctx: dict, m: str, d: Path) -> None:
 
 
 async def _revert_checkout(m: str | None, d, prev: str) -> None:
-    """Put the checkout (and, for systemd, the build) back on ``prev``; raises StepFailed."""
     await updater._run(["git", "checkout", "--quiet", "--detach", prev], d)
     if m == "systemd":
         for argv, env in updater._build_steps(m, d, prev):
@@ -717,7 +653,6 @@ async def _revert_checkout(m: str | None, d, prev: str) -> None:
 
 
 async def _await_replacement(ctx: dict) -> None:
-    """Docker: wait to be replaced. If we are still alive after the grace window the swap never happened."""
     deadline = _now() + grace_seconds()
     while _now() < deadline:
         await _sleep(PROBE_INTERVAL)
@@ -731,7 +666,6 @@ async def _await_replacement(ctx: dict) -> None:
 
 
 def _expected(ctx: dict, which: str) -> str | None:
-    """The version the health answer must report, when it is distinguishable."""
     want, other = (ctx["to"], ctx["from"]) if which == "to" else (ctx["from"], ctx["to"])
     return None if want == other or not want else want
 
@@ -802,11 +736,7 @@ async def _verify_rollback_inner(ctx: dict, why: str) -> None:
         _finish(ctx, "rollback_failed", f"{why}; the restored version is not healthy")
 
 
-# ---- startup ----
-
-
 def resume() -> None:
-    """Finish an update whose process was replaced by the swap itself."""
     st = _load()
     ctx = st["current"]
     if not ctx:
@@ -836,7 +766,6 @@ def resume() -> None:
 
 
 def _wrong_build(ctx: dict, phase: str | None) -> str | None:
-    """After a restart: is the running build the one this phase should be running?"""
     if phase not in ("swapped", "rollback_swapped"):
         return None
     want = ctx.get("to_sha") if phase == "swapped" else ctx.get("from_sha")

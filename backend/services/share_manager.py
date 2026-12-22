@@ -1,12 +1,3 @@
-"""Mount/unmount NFS and SMB (CIFS) network shares.
-
-Mounts are performed with `mount`/`umount` via subprocess using an explicit
-argument list (never a shell), so user-supplied values cannot inject shell
-commands. Mounting requires the process to have privileges (root or
-CAP_SYS_ADMIN); when running in Docker the backend container needs
-`cap_add: [SYS_ADMIN]` and `cifs-utils` / `nfs-common` installed.
-"""
-
 import asyncio
 import logging
 import os
@@ -36,16 +27,12 @@ async def _run(args: list[str]) -> tuple[int, str]:
 
 
 def is_mounted(mount_point: str) -> bool:
-    """Return True if `mount_point` is an active mount point."""
     target = os.path.abspath(mount_point)
     try:
         with open("/proc/mounts", "r", encoding="utf-8") as fh:
             for line in fh:
                 parts = line.split()
                 if len(parts) >= 2:
-                    # Kernel writes special characters in /proc/mounts as octal escapes:
-                    # space as \040, tab as \011, newline as \012, backslash as \134
-                    # Decode them before comparing
                     decoded = re.sub(
                         r"\\([0-7]{3})",
                         lambda m: chr(int(m.group(1), 8)),
@@ -54,13 +41,11 @@ def is_mounted(mount_point: str) -> bool:
                     if decoded == target:
                         return True
     except FileNotFoundError:
-        # /proc/mounts not available (e.g. non-Linux dev host)
         return False
     return False
 
 
 def _write_credentials(share: ShareModel) -> str:
-    """Write an SMB credentials file with 0600 perms; return its path."""
     os.makedirs(_CREDS_DIR, exist_ok=True)
     os.chmod(_CREDS_DIR, stat.S_IRWXU)
     fd, path = tempfile.mkstemp(prefix=f"share-{share.id}-", dir=_CREDS_DIR)
@@ -72,7 +57,6 @@ def _write_credentials(share: ShareModel) -> str:
                 fh.write(f"domain={share.domain}\n")
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except OSError:
-        # Never leave a half-written credentials file behind.
         try:
             os.remove(path)
         except OSError:
@@ -82,7 +66,6 @@ def _write_credentials(share: ShareModel) -> str:
 
 
 def _check_share(share: ShareModel) -> None:
-    """Re-validate a stored share; rows saved by older versions may be unsafe."""
     share_guard.validate_remote(share.type, share.remote)
     share_guard.validate_mount_point(share.mount_point)
     share_guard.validate_credential("username", share.username)
@@ -92,7 +75,7 @@ def _check_share(share: ShareModel) -> None:
 
 
 class MountFolderError(OSError):
-    """Raised when the mount folder cannot be created."""
+    pass
 
 
 def _build_mount_args(share: ShareModel) -> list[str]:
@@ -120,7 +103,6 @@ def _build_mount_args(share: ShareModel) -> list[str]:
             "-o", ",".join(opts),
         ]
 
-    # nfs
     opts = extra if extra else "rw,soft,timeo=30"
     return [
         "mount", "-t", "nfs",
@@ -168,8 +150,6 @@ async def mount_share(share: ShareModel) -> tuple[bool, str]:
 
 
 async def unmount_share(mount_point: str) -> tuple[bool, str]:
-    # Only ever umount a validated share mount point, never an arbitrary path
-    # that happens to be stored in a row.
     try:
         share_guard.validate_mount_point(mount_point)
     except share_guard.ShareError as exc:
@@ -184,7 +164,6 @@ async def unmount_share(mount_point: str) -> tuple[bool, str]:
 
 
 async def auto_mount_all() -> None:
-    """Mount every share flagged auto_mount on startup (best effort)."""
     from models.database import AsyncSessionLocal
     from sqlalchemy import select
 

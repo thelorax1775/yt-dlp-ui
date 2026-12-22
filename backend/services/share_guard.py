@@ -1,18 +1,3 @@
-"""Checks for network-share input, run before anything reaches `mount`.
-
-The API has no login, so every field of a share is untrusted: it ends up in
-the argument list of `mount`, in a credentials file, and in the path handed to
-`umount`. Bad values are rejected, never escaped.
-
-* ``remote``: NFS ``host:/path`` or SMB ``//host/share``; may not start with
-  ``-`` (it would be read as an option), no whitespace or control characters.
-* ``mount_point``: absolute, normalised (no ``..``), strictly inside the mounts
-  base directory (env ``SHARES_BASE``, default ``/mnt``), and never equal to or
-  inside the app data directory or a download folder.
-* ``username`` / ``password`` / ``domain``: no newline, comma or NUL.
-* ``options``: comma separated, only the keys in ``ALLOWED_OPTIONS``.
-"""
-
 import os
 import re
 from pathlib import Path
@@ -22,7 +7,6 @@ from models.database import DATA_DIR
 
 DEFAULT_SHARES_BASE = "/mnt"
 
-# key -> True when it needs a value (key=value), False for a bare flag.
 ALLOWED_OPTIONS = {
     "ro": False,
     "rw": False,
@@ -47,7 +31,7 @@ _VALUE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class ShareError(ValueError):
-    """A share value was refused; the message is safe to show to the user."""
+    pass
 
 
 def shares_base() -> str:
@@ -86,11 +70,6 @@ def validate_mount_point(
     data_dir: Optional[str] = None,
     folders: Optional[list] = None,
 ) -> str:
-    """Return the normalised mount point or raise ShareError.
-
-    ``folders`` are download folders the mount point must not be, or be
-    inside; pass them when they are known (share creation).
-    """
     mp = value or ""
     if _bad_char(mp, allow_space=True):
         raise ShareError("mount_point must not contain control characters")
@@ -99,7 +78,7 @@ def validate_mount_point(
     if ".." in mp.split("/"):
         raise ShareError("mount_point must not contain '..'")
     mp = os.path.normpath(mp)
-    if mp.startswith("//"):  # normpath keeps a leading double slash
+    if mp.startswith("//"):
         mp = "/" + mp.lstrip("/")
 
     base = shares_base()

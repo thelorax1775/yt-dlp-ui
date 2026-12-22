@@ -1,10 +1,3 @@
-"""GET /api/search over HTTP.
-
-The argument building and parsing helpers are covered in test_search.py; this
-checks the route is registered and how it answers. yt-dlp is never run; see
-FakeSubprocess in conftest.py.
-"""
-
 FLAT_LISTING = {
     "entries": [
         {

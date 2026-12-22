@@ -1,5 +1,3 @@
-"""Update check, update job (commands mocked) and the admin check."""
-
 import asyncio
 import functools
 import json
@@ -9,8 +7,6 @@ import httpx
 import pytest
 
 def sync(fn):
-    """No pytest-asyncio here: run an async test on its own loop."""
-
     @functools.wraps(fn)
     def wrapper(*a, **k):
         return asyncio.run(fn(*a, **k))
@@ -37,7 +33,6 @@ def upd(backend, monkeypatch):
 
 
 def github(monkeypatch, upd, routes):
-    """routes: path -> (status, json) or (status, json, headers) or an exception instance."""
     seen = []
 
     def handler(request: httpx.Request):
@@ -60,9 +55,6 @@ BRANCH = {
     "/repos/thelorax1775/yt-dlp-ui/releases/latest": (404, {}),
     "/repos/thelorax1775/yt-dlp-ui/commits/HEAD": (200, {"sha": NEW}),
 }
-
-
-# ---- version compare ----
 
 
 @pytest.mark.parametrize(
@@ -96,7 +88,6 @@ async def test_check_older_equal_newer_by_sha(upd, monkeypatch):
 
     routes[f"/repos/thelorax1775/yt-dlp-ui/compare/{OLD}...{NEW}"] = (200, {"status": "behind"})
     monkeypatch.setenv("APP_VERSION", OLD)
-    # Clear cache so the new compare result is fetched
     upd._cache_clear()
     r = await upd.check()
     assert (r["state"], r["update_available"]) == ("ahead", False)
@@ -113,9 +104,6 @@ async def test_check_uses_latest_release_when_there_is_one(upd, monkeypatch):
     r = await upd.check()
     assert r["latest"] == {"kind": "release", "label": "v2.0.0", "sha": NEW}
     assert r["update_available"] is True
-
-
-# ---- no token / unreachable ----
 
 
 @sync
@@ -147,12 +135,7 @@ async def test_token_is_sent_to_github_but_never_returned(upd, monkeypatch):
     assert r["token_configured"] is True
 
 
-# ---- the job ----
-
-
 class Runner:
-    """Replaces asyncio.create_subprocess_exec; records argv, can fail a step."""
-
     def __init__(self, fail_on=None, dirty=False):
         self.calls, self.fail_on, self.dirty = [], fail_on, dirty
 
@@ -193,15 +176,13 @@ async def test_job_success_runs_expected_commands(upd, monkeypatch):
     r = Runner()
     job = await run_job(upd, monkeypatch, r)
     cmds = r.text()
-    assert job["status"] == "restarting"  # still the old process until the restart lands
+    assert job["status"] == "restarting"
     assert any(c.endswith(f"checkout --quiet --detach {NEW}") for c in cmds)
     assert any("pip install -r" in c for c in cmds)
     assert any("npm --prefix" in c and "build" in c for c in cmds)
     assert cmds[-2:] == ["systemctl restart ytdlp-frontend", "systemctl restart ytdlp-backend"]
-    # checkout happens before build, build before restart
     idx = lambda s: next(i for i, c in enumerate(cmds) if s in c)
     assert idx("checkout") < idx("pip install") < idx("systemctl")
-    # secrets never reach the subprocess environment
     assert all("UPDATE_ADMIN_TOKEN" not in env and "GITHUB_TOKEN" not in env for _, env in r.calls)
     assert "s3cret-admin" not in str(job)
 
@@ -210,7 +191,7 @@ async def test_job_success_runs_expected_commands(upd, monkeypatch):
 async def test_job_restart_on_new_version_is_marked_succeeded(upd, monkeypatch):
     await run_job(upd, monkeypatch, Runner())
     monkeypatch.setenv("APP_VERSION", NEW)
-    upd._job = None  # new process reads the saved file
+    upd._job = None
     upd.resolve_after_restart()
     assert upd.get_job()["status"] == "succeeded"
 
@@ -221,7 +202,7 @@ async def test_failing_build_keeps_old_version_running(upd, monkeypatch):
     job = await run_job(upd, monkeypatch, r)
     cmds = r.text()
     assert job["status"] == "failed" and "failed" in job["error"]
-    assert not any(c.startswith("systemctl") for c in cmds)  # never restarted
+    assert not any(c.startswith("systemctl") for c in cmds)
     assert cmds[-1].endswith(f"checkout --quiet --detach {OLD}") or any(
         c.endswith(f"checkout --quiet --detach {OLD}") for c in cmds
     )
@@ -271,9 +252,7 @@ async def test_docker_update_keeps_the_updater_override(upd, monkeypatch):
     assert _files(build) == ["docker-compose.yml", "docker-compose.update.yml"]
     assert up[0] == "compose" and up[-2:] == ["up", "-d"]
     assert _files(up) == ["docker-compose.yml", "docker-compose.update.yml"]
-    # project directory and name come from the checkout folder, same as the first start
     assert helper[helper.index("-w") + 1] == app
-    # the helper receives what ${APP_DIR:?} and ${UPDATE_ADMIN_TOKEN:?} need, by name only
     passed = {helper[i + 1] for i, a in enumerate(helper) if a == "-e"}
     assert {"APP_DIR", "UPDATE_ADMIN_TOKEN", "GITHUB_TOKEN", "APP_VERSION"} <= passed
     assert helper_env["APP_DIR"] == app and helper_env["UPDATE_ADMIN_TOKEN"] == "s3cret-admin"
@@ -319,9 +298,6 @@ async def test_no_shell_and_target_comes_only_from_github(upd, monkeypatch):
     assert "sh" not in {a[0] for a, _ in r.calls}
 
 
-# ---- HTTP + permission ----
-
-
 def test_update_needs_the_admin_token(client, upd, monkeypatch):
     runner = Runner()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
@@ -354,7 +330,7 @@ def test_update_endpoint_with_token_starts_job_and_status_is_pollable(client, up
     github(monkeypatch, upd, {**BRANCH, f"/repos/thelorax1775/yt-dlp-ui/compare/{OLD}...{NEW}": (200, {"status": "ahead"})})
     r = client.post("/api/update", headers={"X-Admin-Token": "s3cret-admin"}, json={"ref": "; rm -rf /"})
     assert r.status_code == 202, r.text
-    assert r.json()["job"]["target"] == NEW  # body is ignored
+    assert r.json()["job"]["target"] == NEW
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         polled = client.get("/api/update/job")

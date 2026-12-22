@@ -1,28 +1,4 @@
 #!/usr/bin/env python3
-"""Standalone verifier/rollback that outlives the update swap.
-
-The in-app updater swaps the running build for the new one. The post-swap
-health check normally runs inside the NEW build (services/update_contract.py
-resume()), which cannot help when that build never starts. This script is
-copied from the OLD build before the swap and started detached (a transient
-systemd unit, or a helper container made from the old image), so it runs
-whatever happens to the new code.
-
-It needs nothing from the app: Python standard library only. Usage::
-
-    python update_verifier.py <spec.json>
-
-The spec (written by the updater, never holding a secret) names the update,
-the health URL, the backup and the exact commands for the rollback. Secrets
-the commands need are inherited from this process's environment, by name.
-
-Steps: wait for the swap (state phase ``swapped``), probe the health URL (3
-successes 5 s apart within the grace window, the answer must be the target
-build), and on failure: restore the data from the tar backup, check out the
-old commit, rebuild, restart, probe again, and record ``rolled_back`` or
-``rollback_failed`` in update-state.json and update-history.jsonl (the same
-files and shapes the app writes).
-"""
 
 import hashlib
 import json
@@ -50,11 +26,8 @@ class Failed(Exception):
     pass
 
 
-# ---- seams (tests replace these) ----
-
-
 def _now() -> float:
-    return time.time()  # wall clock: the state file's phase_at is wall clock too
+    return time.time()
 
 
 def _sleep(seconds: float) -> None:
@@ -91,9 +64,6 @@ def run_cmd(argv: list[str], cwd: str, env: dict) -> str:
 
 
 PASS_ENV: tuple = ()
-
-
-# ---- state files (same shapes as services/update_contract.py) ----
 
 
 class Files:
@@ -162,9 +132,6 @@ class Files:
         return True
 
 
-# ---- backup restore (same archive as services/update_backup.py) ----
-
-
 def restore_backup(path: str, dest: str) -> int:
     p = Path(path)
     try:
@@ -220,11 +187,7 @@ def prune(backup_dir: str, keep: int = KEEP) -> int:
     return max(0, len(found) - keep)
 
 
-# ---- probing ----
-
-
 def build_is_target(spec: dict, which: str) -> bool:
-    """Does the running build carry the commit this phase expects (APP_VERSION)?"""
     argv = spec.get("identify_argv")
     if not argv:
         return True
@@ -253,11 +216,7 @@ def health_pass(spec: dict, which: str) -> bool:
         _sleep(PROBE_INTERVAL)
 
 
-# ---- the job ----
-
-
 def wait_for_swap(f: Files) -> dict | None:
-    """The state entry once the swap happened; None when the update ended some other way."""
     started = _now()
     while True:
         cur = f.current()
@@ -266,14 +225,13 @@ def wait_for_swap(f: Files) -> dict | None:
         if cur.get("phase") == "swapped":
             return cur
         if cur.get("phase") not in ("starting", "backup", "building"):
-            return None  # someone else is already handling it
+            return None
         if _now() - started > MAX_WAIT_FOR_SWAP:
             return None
         _sleep(PROBE_INTERVAL)
 
 
 def old_build_still_runs(spec: dict) -> bool:
-    """The swap never replaced the old build: it still answers as itself."""
     if not spec.get("identify_argv"):
         return False
     ok, _v = probe_health(spec["health_url"])
@@ -310,7 +268,7 @@ def rollback(f: Files, why: str) -> None:
         return
     healthy = health_pass(spec, "from")
     if f.current() is None:
-        return  # the restarted old build finished the job itself
+        return
     if healthy:
         f.add("rollback", "ok", "previous version is healthy again")
         f.finish("rolled_back", why)
@@ -320,17 +278,14 @@ def rollback(f: Files, why: str) -> None:
 
 
 def run(spec: dict) -> str:
-    """Verify the swap; returns what happened (for logs and tests)."""
     f = Files(spec)
     cur = wait_for_swap(f)
     if cur is None:
         return "nothing_to_do"
     f.add("verifier", "ok", "watching the swap from outside the new build")
-    # the clock starts at the swap, not at the moment this process looked
     window_start = float(cur.get("phase_at") or _now())
     if health_pass({**spec, "grace": max(5, spec["grace"] - max(0, _now() - window_start))}, "to"):
         f.add("health", "ok", "verified by the verifier")
-        # the new build normally ends the job itself; give it a moment first
         waited = 0
         while f.current() is not None and waited < OK_FINISH_DELAY:
             _sleep(PROBE_INTERVAL)
@@ -341,7 +296,6 @@ def run(spec: dict) -> str:
             return "ok"
         return "ok_by_app"
     f.add("health", "failed", f"no {PROBE_SUCCESSES} healthy answers from the target build within {spec['grace']}s")
-    # the new build may have finished the job in the meantime
     if f.current() is None or f.current().get("phase") != "swapped":
         return "handled_elsewhere"
     if old_build_still_runs(spec):

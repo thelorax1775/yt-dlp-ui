@@ -24,7 +24,6 @@ logger = logging.getLogger(__name__)
 
 INTERRUPTED_MESSAGE = "interrupted by restart"
 
-# Compact one-line progress template emitted by yt-dlp per tick.
 PROGRESS_TEMPLATE = (
     "PROGRESS %(progress.status)s %(progress._percent_str)s "
     "%(progress._speed_str)s %(progress._eta_str)s"
@@ -34,23 +33,17 @@ PROGRESS_RE = re.compile(
     r"^PROGRESS\s+(\S+)\s+(N/A|[\d.]+)%\s+(.+?)\s+(\S+)\s*$"
 )
 
-# yt-dlp prints the final merged/destination path with these markers.
 DEST_RE = re.compile(r"\[(?:download|Merger|ExtractAudio)\].*?(?:Destination:|to|into)\s+\"?(.+?)\"?$")
 
-# Emitted by our `--print after_move:...` flag once the final file is in place;
-# more reliable than DEST_RE, which stays as a fallback for older yt-dlp.
 FILEPATH_PRINT_TEMPLATE = "after_move:OUTPATH %(filepath)s"
 FILEPATH_RE = re.compile(r"^OUTPATH (.+)$")
 
 
 def _is_audio_only(job: "Job") -> bool:
-    """True when the job extracts audio rather than keeping the video."""
     return job.format_id == "bestaudio"
 
 
 class Job:
-    """In-memory representation of a download job."""
-
     def __init__(self, url: str, format_id: Optional[str]):
         self.id = str(uuid.uuid4())
         self.url = url
@@ -65,8 +58,6 @@ class Job:
         self.error: Optional[str] = None
         self.created_at = utcnow()
         self.updated_at = utcnow()
-        # Bumped on every retry. A queue entry only runs while it carries the
-        # job's current attempt, so a stale entry can never start a second run.
         self.attempt = 0
 
     def to_response(self) -> JobResponse:
@@ -101,8 +92,6 @@ class DownloadManager:
         self._persist_tasks: set[asyncio.Task] = set()
         self._running = False
 
-    # ---------- lifecycle ----------
-
     async def start(self) -> None:
         self._running = True
         await self._load_jobs()
@@ -123,17 +112,10 @@ class DownloadManager:
         for w in workers:
             w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        # Database writes started by a cancelled worker finish before we return,
-        # so no connection is left half-closed.
         if self._persist_tasks:
             await asyncio.gather(*list(self._persist_tasks), return_exceptions=True)
 
     async def _load_jobs(self) -> None:
-        """Read the jobs table back. Nothing is restarted automatically.
-
-        Jobs that were queued or downloading when the last process died are
-        marked failed ("interrupted by restart") so they can be retried.
-        """
         async with AsyncSessionLocal() as session:
             rows = (await session.execute(select(JobModel))).scalars().all()
             for row in rows:
@@ -172,8 +154,6 @@ class DownloadManager:
     async def _get_settings(self) -> SettingsModel:
         async with AsyncSessionLocal() as session:
             return await session.get(SettingsModel, 1)
-
-    # ---------- public API ----------
 
     async def enqueue(self, req: DownloadRequest) -> Job:
         job = Job(url=req.url, format_id=req.format_id)
@@ -230,8 +210,6 @@ class DownloadManager:
         q: asyncio.Queue = asyncio.Queue()
         self._subscribers.append(q)
         try:
-            # send current snapshot immediately (copy: q.put awaits, and a
-            # concurrent enqueue() would mutate the dict mid-iteration)
             for job in list(self._jobs.values()):
                 await q.put(job.to_dict())
             while True:
@@ -240,15 +218,12 @@ class DownloadManager:
         finally:
             self._subscribers.remove(q)
 
-    # ---------- internals ----------
-
     async def _broadcast(self, job: Job) -> None:
         payload = job.to_dict()
         for q in list(self._subscribers):
             await q.put(payload)
 
     async def _persist_job(self, job: Job) -> None:
-        """Write the job row; cancelling the caller cannot cut the write off."""
         task = asyncio.ensure_future(self._persist_job_now(job))
         self._persist_tasks.add(task)
         task.add_done_callback(self._persist_tasks.discard)
@@ -290,14 +265,12 @@ class DownloadManager:
             await session.commit()
 
     def _target_folder(self, job: Job, settings: SettingsModel) -> str:
-        """Audio-only jobs land in the audio folder when one is configured."""
         if _is_audio_only(job) and settings.audio_download_folder:
             return settings.audio_download_folder
         return settings.download_folder
 
     def _build_args(self, job: Job, settings: SettingsModel) -> list[str]:
         folder = self._target_folder(job, settings)
-        # Escape any "%" in the folder so yt-dlp doesn't treat it as a template.
         safe_folder = folder.replace("%", "%%")
         output_template = os.path.join(safe_folder, "%(title)s.%(ext)s")
         args = [
@@ -305,8 +278,6 @@ class DownloadManager:
             "--no-playlist",
             "--newline",
             "--no-colors",
-            # --print implies --quiet, so force progress back on to keep the
-            # progress-template lines flowing.
             "--progress",
             "--progress-template",
             PROGRESS_TEMPLATE,
@@ -317,9 +288,6 @@ class DownloadManager:
         ]
         args += resolve_cookies_args(settings)
 
-        # Only pass --ffmpeg-location when a real path is configured.
-        # yt-dlp finds ffmpeg on PATH automatically; passing the bare name
-        # "ffmpeg" to --ffmpeg-location actually breaks detection.
         if settings.ffmpeg_path and settings.ffmpeg_path not in ("ffmpeg", ""):
             args += ["--ffmpeg-location", settings.ffmpeg_path]
 
@@ -331,9 +299,6 @@ class DownloadManager:
                 "-x",
                 "--audio-format",
                 settings.audio_format,
-                # Untagged audio shows up in a music library as "Unknown
-                # Artist", so write what YouTube knows into the file, and
-                # fall back to the uploader when it reports no artist.
                 "--embed-metadata",
                 "--parse-metadata",
                 "%(artist,uploader|)s:%(meta_artist)s",
@@ -341,7 +306,6 @@ class DownloadManager:
         elif fmt and fmt != "bestvideo":
             args += ["-f", fmt]
         else:
-            # default / bestvideo -> best merged video+audio
             args += ["-f", "bestvideo*+bestaudio/best"]
 
         args.append(job.url)
@@ -354,8 +318,6 @@ class DownloadManager:
             except asyncio.CancelledError:
                 break
 
-            # Skip entries left behind by a cancel or a retry: a job runs once
-            # per attempt, and only while it is still waiting in the queue.
             cancel_event = self._cancel_events.get(job.id)
             if (
                 attempt != job.attempt
@@ -384,12 +346,10 @@ class DownloadManager:
         settings = await self._get_settings()
         os.makedirs(self._target_folder(job, settings), exist_ok=True)
 
-        # fetch lightweight metadata for title/thumbnail (best effort, but a
-        # lookup that hangs fails the job, and cancel kills it)
         try:
             await self._enrich_metadata(job, settings, cancel_event)
         except lookup.LookupCancelled:
-            return  # cancel() already recorded the cancelled state
+            return
         if cancel_event.is_set() or attempt != job.attempt:
             return
 
@@ -438,7 +398,6 @@ class DownloadManager:
                 await self._broadcast(job)
                 continue
 
-            # Progress ticks are not output worth surfacing as an error later.
             if line.startswith("PROGRESS"):
                 continue
 
@@ -526,5 +485,4 @@ class DownloadManager:
                 self._processes.pop(job.id, None)
 
 
-# global singleton
 manager = DownloadManager()

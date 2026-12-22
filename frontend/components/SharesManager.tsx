@@ -66,7 +66,6 @@ export function SharesManager() {
   }
 
   useEffect(() => {
-    // Initial load on mount; the fetch helper sets loading/error state itself.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     refresh();
   }, []);

@@ -1,9 +1,3 @@
-"""Download queue: cancel/retry, restart recovery, stuck lookups.
-
-A small shell script named ``yt-dlp-fake`` in tmp_path really runs (see the
-``real_program`` fixture); yt-dlp itself never does and nothing uses the network.
-"""
-
 import os
 import sqlite3
 import time
@@ -22,11 +16,6 @@ def write_script(path, body):
 
 @pytest.fixture
 def fake_ytdlp(backend, client, downloads_dir, real_program):
-    """Install a fake yt-dlp. Returns (script, runs_file, gate_file).
-
-    Download runs append a line to runs_file and wait until gate_file exists.
-    Lookups (--dump-single-json) answer at once.
-    """
     runs = backend.tmp_path / "runs.txt"
     gate = backend.tmp_path / "gate"
     script = write_script(
@@ -45,7 +34,7 @@ echo "OUTPATH {downloads_dir}/out.mp4"
     response = client.post("/api/settings", json={"ytdlp_path": str(script)})
     assert response.status_code == 200, response.text
     yield script, runs, gate
-    gate.touch()  # never leave a fake download waiting
+    gate.touch()
 
 
 def run_count(runs):
@@ -68,7 +57,6 @@ def test_cancel_then_retry_of_a_queued_job_runs_it_once(
     ids = [
         client.post("/api/download", json={"url": URL + str(n)}).json()["id"] for n in range(3)
     ]
-    # Two workers are busy with jobs 0 and 1; job 2 is still waiting.
     wait_until(lambda: run_count(runs) == 2)
     assert client.delete(f"/api/jobs/{ids[2]}").status_code == 200
     assert client.post(f"/api/jobs/{ids[2]}/retry").status_code == 200
@@ -110,7 +98,6 @@ def test_jobs_survive_a_restart(backend, fake_ytdlp, db, wait_for_job):
     for status in ("queued", "downloading", "finished", "failed"):
         insert_job(backend.db_path, status, status)
 
-    # A new process: freshly imported modules on the same database file.
     from tests.conftest import _purge_app_modules
 
     _purge_app_modules()
@@ -125,11 +112,9 @@ def test_jobs_survive_a_restart(backend, fake_ytdlp, db, wait_for_job):
             assert jobs[job_id]["error"] == "interrupted by restart"
         assert jobs["finished"]["status"] == "finished"
         assert jobs["failed"]["status"] == "failed"
-        # Nothing was started on its own.
         time.sleep(0.3)
         assert run_count(runs) == 0
 
-        # The marking is saved, and a failed job can be retried.
         assert second.post("/api/jobs/queued/retry").status_code == 200
         gate.touch()
         deadline = time.monotonic() + 5
@@ -191,8 +176,6 @@ def test_lookup_timeout_fails_the_job_and_frees_the_worker(
     from services import metadata
 
     monkeypatch.setattr(metadata, "LOOKUP_TIMEOUT_SECONDS", 1)
-    # One worker only (it is read at start), so the second job can only run if
-    # the timed-out lookup released that worker.
     assert client.post("/api/settings", json={"concurrent_downloads": 1}).status_code == 200
     client.portal.call(backend.download_manager.manager.stop)
     client.portal.call(backend.download_manager.manager.start)
@@ -207,7 +190,6 @@ def test_lookup_timeout_fails_the_job_and_frees_the_worker(
     assert "timed out" in job["error"]
     assert not alive(pid)
 
-    # The only worker is free again: a second job is picked up (and times out too).
     second = client.post("/api/download", json={"url": URL + "again"}).json()["id"]
     assert wait_for_job(second, timeout=6)["status"] == "failed"
 

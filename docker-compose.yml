@@ -7,22 +7,12 @@ services:
     container_name: ytdlp-backend
     restart: unless-stopped
     volumes:
-      # Persist SQLite DB and downloads on the host
       - ./data:/app/data
       - ${DOWNLOAD_DIR:-./downloads}:/downloads
     environment:
-      # SQLite file lives in the mounted data dir
       - DATABASE_PATH=/app/data/ytdlp_ui.db
-      # yt-dlp is upgraded on every container start so it keeps working as
-      # YouTube changes. Set to 0 to pin the image's bundled version.
       - YTDLP_AUTO_UPDATE=1
-      # Web origins allowed to call the API from a browser (CORS), comma
-      # separated, e.g. https://tools.example.org,http://localhost:5173
-      # Leave empty: the bundled frontend talks to the API through its own
-      # /api proxy and needs none. "*" is ignored.
       - CORS_ORIGINS=
-    # Required to mount SMB/NFS network shares from inside the container.
-    # Remove this block if you don't use the network-shares feature.
     cap_add:
       - SYS_ADMIN
       - DAC_READ_SEARCH
@@ -35,8 +25,6 @@ services:
     build:
       context: ./frontend
       args:
-        # Baked into the Next.js build — sets the /api proxy target so the
-        # frontend can reach the backend container.
         BACKEND_URL: http://backend:8000
     container_name: ytdlp-frontend
     restart: unless-stopped

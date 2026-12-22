@@ -1,10 +1,3 @@
-"""Settings and cross-site access: what a visitor without a login cannot do.
-
-The API has no login, so these checks are what keeps a posted setting (or a
-website open in the user's browser) from reaching the database and cookies or
-from starting an arbitrary program.
-"""
-
 import os
 
 import pytest
@@ -26,9 +19,6 @@ def preflight(client, origin, path="/api/settings", method="POST"):
 
 def stored(db, column):
     return db(f"SELECT {column} FROM settings WHERE id = 1")[0][0]
-
-
-# ---- cross-site access (CORS) ----
 
 
 def test_no_website_is_allowed_by_default(client):
@@ -85,8 +75,6 @@ def test_wildcard_origin_is_ignored(client):
     "content_type", ["text/plain", "application/x-www-form-urlencoded", None]
 )
 def test_post_a_website_can_send_unasked_cannot_change_settings(client, db, content_type):
-    # Browsers send these without a preflight, so the missing CORS headers do
-    # not stop them. The API must not read such a body as JSON.
     request = client.build_request(
         "POST", "/api/settings", content=b'{"audio_format": "flac"}', headers={"Origin": EVIL}
     )
@@ -98,9 +86,6 @@ def test_post_a_website_can_send_unasked_cannot_change_settings(client, db, cont
 
     assert response.status_code == 422
     assert stored(db, "audio_format") == "mp3"
-
-
-# ---- download folders ----
 
 
 @pytest.fixture
@@ -182,7 +167,6 @@ def test_download_folder_accepts_a_folder_that_can_be_created(client, backend, d
 
     assert response.status_code == 200, response.text
     assert stored(db, "download_folder") == str(folder)
-    # Checking is not creating.
     assert not (backend.tmp_path / "new").exists()
 
 
@@ -215,7 +199,6 @@ def test_refused_folder_stores_nothing_else_from_the_same_request(client, backen
 
 
 def test_database_cannot_be_fetched_by_moving_the_download_folder(client, backend):
-    # The attack from the audit: point the root at the parent, then download.
     client.post("/api/settings", json={"download_folder": str(backend.data_dir.parent)})
 
     response = client.get("/api/files/download", params={"path": "data/test.db"})
@@ -225,8 +208,6 @@ def test_database_cannot_be_fetched_by_moving_the_download_folder(client, backen
 
 
 def test_unchanged_values_from_an_older_setup_do_not_block_other_settings(client, db):
-    # The settings page posts every field. Values stored before these checks
-    # existed must not make the whole form unsaveable.
     client.get("/api/settings")
     db("UPDATE settings SET download_folder = '/', ytdlp_path = '/opt/old/ytdl'")
 
@@ -240,12 +221,8 @@ def test_unchanged_values_from_an_older_setup_do_not_block_other_settings(client
     assert stored(db, "download_folder") == "/"
 
 
-# ---- yt-dlp program ----
-
-
 @pytest.fixture
 def script(backend, real_program):
-    """An executable script that leaves a marker file when it is run."""
     marker = backend.tmp_path / "marker"
 
     def make(name: str, mode: int = 0o755):
@@ -295,7 +272,6 @@ def test_ytdlp_path_refuses_everything_but_ytdlp(client, backend, db, value):
 
     assert response.status_code == 422, response.text
     assert stored(db, "ytdlp_path") == "yt-dlp"
-    # Only the stored default was ever asked for its version.
     assert all(call[0] == "yt-dlp" for call in backend.subprocess.calls)
 
 
@@ -335,9 +311,6 @@ def test_ytdlp_path_accepts_an_absolute_path_to_an_executable_ytdlp(client, db, 
     assert response.status_code == 200, response.text
     assert stored(db, "ytdlp_path") == str(path)
     assert response.json()["ytdlp_version"] == "1.2.3"
-
-
-# ---- ffmpeg_path and cookies_file_path ----
 
 
 def _exe(path, mode=0o755):

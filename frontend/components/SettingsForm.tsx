@@ -29,8 +29,6 @@ const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav", "aac"];
 export function SettingsForm() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [saving, setSaving] = useState(false);
-  // Cookie text is write-only (the API never returns it), so it lives in its
-  // own state and is only sent when the user actually pasted something.
   const [cookiesText, setCookiesText] = useState("");
   const [clearingCookies, setClearingCookies] = useState(false);
 

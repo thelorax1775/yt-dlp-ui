@@ -75,10 +75,7 @@ async def delete_share(share_id: int):
         row = await session.get(ShareModel, share_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Share not found")
-        # Unmount before removing, but keep the row if the mount is still active.
         _ok, message = await share_manager.unmount_share(row.mount_point)
-        # A stored unsafe mount point is refused before any umount is attempted;
-        # preserve the existing behavior of removing that stale database row.
         if (
             not message.startswith("Refusing to unmount:")
             and share_manager.is_mounted(str(row.mount_point))

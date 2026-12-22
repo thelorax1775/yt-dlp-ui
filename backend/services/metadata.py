@@ -11,21 +11,18 @@ from services.cookies import resolve_cookies_args
 
 logger = logging.getLogger(__name__)
 
-# A title/info lookup that takes longer than this is killed. Read at call time,
-# so tests can lower it.
 LOOKUP_TIMEOUT_SECONDS = 60
 
 
 class LookupTimeout(Exception):
-    """The yt-dlp lookup ran past LOOKUP_TIMEOUT_SECONDS and was killed."""
+    pass
 
 
 class LookupCancelled(Exception):
-    """The lookup was cancelled and its process killed."""
+    pass
 
 
 def kill_process(proc) -> None:
-    """SIGKILL the process and anything it started (it leads its own session)."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
         return
@@ -38,12 +35,6 @@ def kill_process(proc) -> None:
 
 
 async def run_lookup(args, cancel_event: Optional[asyncio.Event] = None, on_start=None):
-    """Run a yt-dlp lookup; return (returncode, stdout, stderr).
-
-    Raises LookupTimeout after LOOKUP_TIMEOUT_SECONDS and LookupCancelled once
-    ``cancel_event`` is set. In both cases, and when the calling task is
-    cancelled, the process is killed and reaped before this returns.
-    """
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -88,7 +79,6 @@ async def _get_settings() -> Optional[SettingsModel]:
 
 
 def extract_error(output: str) -> str:
-    """Pull the ERROR line(s) out of yt-dlp output, falling back to the tail."""
     lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
     errors = [ln for ln in lines if ln.startswith("ERROR")]
     if errors:
@@ -120,7 +110,6 @@ async def fetch_metadata(url: str) -> MetadataResponse:
     raw = json.loads(stdout.decode(errors="replace"))
 
     formats: list[FormatInfo] = []
-    # best (largest) filesize seen per video height, for the resolution picker
     by_height: dict[int, dict] = {}
 
     for f in raw.get("formats", []):
@@ -141,7 +130,6 @@ async def fetch_metadata(url: str) -> MetadataResponse:
             )
         )
 
-        # Only count real video streams (skip audio-only / images)
         if height and vcodec and vcodec != "none":
             cur = by_height.get(height)
             if cur is None or (size or 0) > (cur.get("filesize") or 0):

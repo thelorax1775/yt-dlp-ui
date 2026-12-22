@@ -22,7 +22,6 @@ async function handle<T>(resPromise: Promise<Response>): Promise<T> {
       const body = await res.json();
       detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
     } catch {
-      /* ignore */
     }
     throw new Error(detail);
   }

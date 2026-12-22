@@ -1,5 +1,3 @@
-"""Health, settings and history endpoints."""
-
 import os
 import stat
 from pathlib import Path
@@ -16,7 +14,6 @@ def test_health(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    # The version is read from the VERSION file, not hard-coded here.
     version_file = Path(__file__).resolve().parents[2] / "VERSION"
     try:
         expected = version_file.read_text(encoding="utf-8").strip()
@@ -28,9 +25,6 @@ def test_health(client):
 def test_startup_creates_database_in_temp_dir(client, backend):
     assert backend.db_path.is_file()
     assert backend.database.DATA_DIR == str(backend.data_dir)
-
-
-# ---- settings ----
 
 
 def test_settings_defaults(client, backend):
@@ -48,7 +42,6 @@ def test_settings_defaults(client, backend):
         "cookies_file_path": None,
         "ytdlp_version": backend.subprocess.version,
     }
-    # The version came from the fake, not from a real yt-dlp.
     assert backend.subprocess.calls == [["yt-dlp", "--version"]]
 
 
@@ -66,7 +59,6 @@ def test_settings_round_trip(client, backend):
     assert fetched.json()["download_folder"] == folder
     assert fetched.json()["audio_format"] == "opus"
     assert fetched.json()["concurrent_downloads"] == 4
-    # Fields that were not sent keep their values.
     assert fetched.json()["ytdlp_path"] == "yt-dlp"
     assert fetched.json()["ffmpeg_path"] == "ffmpeg"
 
@@ -81,7 +73,6 @@ def test_settings_stores_and_returns_the_audio_folder(client, backend, db):
     assert posted.json()["audio_download_folder"] == folder
     assert fetched.json()["audio_download_folder"] == folder
     assert db("SELECT audio_download_folder FROM settings WHERE id = 1") == [(folder,)]
-    # The normal download folder is a separate setting and is left alone.
     assert fetched.json()["download_folder"] == "/downloads"
 
 
@@ -153,9 +144,6 @@ def test_settings_empty_cookies_clears_them(client, backend):
     assert response.status_code == 200
     assert response.json()["cookies_configured"] is False
     assert not (backend.data_dir / "cookies.txt").exists()
-
-
-# ---- history ----
 
 
 def test_history_is_empty_on_a_fresh_database(client):

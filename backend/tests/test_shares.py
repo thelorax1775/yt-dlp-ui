@@ -1,9 +1,3 @@
-"""Network shares: the argument list handed to `mount`.
-
-`mount` and `umount` are never run; see FakeSubprocess in conftest.py. Mount
-points and the SMB credentials directory are temp folders.
-"""
-
 import os
 import stat
 
@@ -36,7 +30,6 @@ def test_nfs_mount_args(backend):
         "-o", "rw,soft,timeo=30",
     ]
     assert os.path.isdir(share.mount_point)
-    # NFS needs no credentials file.
     assert not backend.creds_dir.exists()
 
 
@@ -108,7 +101,6 @@ def test_share_api_hides_password_and_mounts_through_the_fake(client, backend):
     assert "password" not in share
     assert share["mounted"] is False
     assert "test-only-pass" not in client.get("/api/shares").text
-    # Saving a share must not mount it.
     assert backend.subprocess.calls_to("mount") == []
 
     mounted = client.post(f"/api/shares/{share['id']}/mount")
@@ -229,8 +221,6 @@ def test_share_api_rejects_unknown_type_and_unknown_id(client, backend):
     assert client.delete("/api/shares/999").status_code == 404
     assert backend.subprocess.calls == []
 
-
-# --- unsafe input -----------------------------------------------------------
 
 import pytest
 
@@ -367,7 +357,6 @@ def _insert_share(backend, mount_point):
 
 
 def test_unmount_and_delete_never_run_umount_outside_the_base(client, backend, monkeypatch):
-    # Pretend everything is mounted so only the validation can stop umount.
     monkeypatch.setattr(backend.share_manager, "is_mounted", lambda _mp: True)
     sid = _insert_share(backend, str(backend.data_dir))
     sid2 = _insert_share(backend, "/etc")
@@ -400,11 +389,7 @@ def test_mounting_a_stored_unsafe_share_is_refused(client, backend):
     assert backend.subprocess.calls_to("mount") == []
 
 
-# --- mount point guards that the base rule alone would not catch -------------
-
-
 def test_mount_point_may_not_overlap_the_data_dir_inside_the_base(client, backend, monkeypatch):
-    # Base is the folder holding the data dir, so only the data-dir rule applies.
     monkeypatch.setenv("SHARES_BASE", str(backend.tmp_path))
     (backend.data_dir / "x").mkdir()
     (backend.tmp_path / "up" / "data2").mkdir(parents=True)
@@ -412,11 +397,9 @@ def test_mount_point_may_not_overlap_the_data_dir_inside_the_base(client, backen
     for mp in (backend.data_dir, backend.data_dir / "x"):
         assert _post(client, backend, mount_point=str(mp)).status_code == 422, mp
 
-    # A folder above the data dir (still below the base) contains it.
     monkeypatch.setenv("SHARES_BASE", str(backend.tmp_path.parent))
     assert _post(client, backend, mount_point=str(backend.tmp_path)).status_code == 422
 
-    # A sibling of the data dir is fine.
     monkeypatch.setenv("SHARES_BASE", str(backend.tmp_path))
     assert _post(client, backend, mount_point=str(backend.tmp_path / "up")).status_code == 200
     assert client.get("/api/shares").json()[0]["mount_point"] == str(backend.tmp_path / "up")

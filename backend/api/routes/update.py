@@ -8,7 +8,6 @@ router = APIRouter()
 
 
 def _error(status: int, code: str, message: str, **extra) -> JSONResponse:
-    # STANDARD B9 error format.
     return JSONResponse({"error": code, "message": message, **extra}, status_code=status)
 
 
@@ -27,7 +26,6 @@ async def update_check():
 
 @router.get("/update/job")
 async def update_job():
-    """The legacy update job and its log (the Settings > Updates card polls this)."""
     return {"job": updater.get_job()}
 
 
@@ -37,7 +35,6 @@ async def update_status(
     authorization: str | None = Header(default=None),
     x_admin_token: str | None = Header(default=None),
 ):
-    """STANDARD B1."""
     if not contract.check_token(authorization, x_admin_token):
         return _unauthorized()
     return await contract.status(refresh=bool(refresh))
@@ -49,7 +46,6 @@ async def update_history(
     authorization: str | None = Header(default=None),
     x_admin_token: str | None = Header(default=None),
 ):
-    """STANDARD B7: the latest history lines, oldest first."""
     if not contract.check_token(authorization, x_admin_token):
         return _unauthorized()
     return {"entries": contract.history(limit)}
@@ -61,7 +57,6 @@ async def update_apply(
     authorization: str | None = Header(default=None),
     x_admin_token: str | None = Header(default=None),
 ):
-    """STANDARD B2."""
     if not contract.check_token(authorization, x_admin_token):
         return _unauthorized()
     raw = await request.body()
@@ -89,8 +84,6 @@ async def update_apply(
 
 @router.post("/update", status_code=202)
 async def update_start(x_admin_token: str | None = Header(default=None)):
-    # No login in this app: an admin token from the environment gates the
-    # update. The custom header also makes a browser preflight other sites fail.
     if not updater.admin_token():
         raise HTTPException(403, "Updating is disabled: set UPDATE_ADMIN_TOKEN on the backend.")
     if not updater.check_admin(x_admin_token):

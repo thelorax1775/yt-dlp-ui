@@ -1,22 +1,11 @@
-"""The health endpoint reports the version from the VERSION file."""
-
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# The file the app reads: at the repository root, next to check.sh.
 VERSION_FILE = ROOT / "VERSION"
-# The copy inside the Docker build context (see backend/Dockerfile). It must
-# never drift from the root file, or the deployed image reports another
-# version than the checkout.
 VERSION_COPY = ROOT / "backend" / "VERSION"
 
 
 def version_file_text(path: Path) -> str:
-    """Contents of a VERSION file, or "unknown" when it is not there.
-
-    The app's own rule, repeated here so the test still fails with a clean
-    assertion (rather than a crash) on a checkout that has no VERSION file.
-    """
     try:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
@@ -36,7 +25,6 @@ def test_health_reports_the_version_file(client):
 
 def test_version_is_a_date(client):
     expected = version_file_text(VERSION_FILE)
-    # YYYY.MM.DD, the only format STANDARD A5 allows without a release cadence
     assert len(expected) == 10
     assert expected == f"{expected[:4]}.{expected[5:7]}.{expected[8:10]}"
     assert expected[:4].isdigit() and expected[5:7].isdigit() and expected[8:].isdigit()
@@ -63,11 +51,6 @@ def test_version_is_unknown_when_no_version_file_exists(client, monkeypatch):
 
 
 def test_version_is_found_in_the_docker_image_layout(tmp_path):
-    """In the image the module is /app/services/version.py, the file /app/VERSION.
-
-    There is no /app/backend there, so the lookup must still find the file.
-    The module is copied into a fake image root and imported from there.
-    """
     import importlib.util
 
     image_root = tmp_path / "app"

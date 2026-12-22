@@ -18,7 +18,6 @@ def search_args(
     channel_url: Optional[str] = None,
     limit: int = 5,
 ) -> list[str]:
-    """Build the yt-dlp argv for a search-style (--flat-playlist) listing."""
     base = [ytdlp_path, "--dump-single-json", "--flat-playlist", "--no-warnings", *cookie_args]
 
     if channel_url is not None:
@@ -31,7 +30,6 @@ def search_args(
 
 
 def parse_flat_entries(raw: dict) -> list[dict]:
-    """Turn yt-dlp's --flat-playlist JSON into plain result rows."""
     rows: list[dict] = []
     for entry in raw.get("entries") or []:
         vid = entry.get("id")
@@ -56,13 +54,11 @@ def parse_flat_entries(raw: dict) -> list[dict]:
 
 
 def normalize_channel(value: str) -> str:
-    """Accept a channel URL or bare handle and return a canonical channel URL."""
     v = value.strip()
 
     if v.startswith(("http://", "https://")):
         parsed = urlsplit(v)
         hostname = parsed.hostname or ""
-        # hostname is already lowercased by urlsplit
         is_youtube_host = (
             hostname == "youtube.com"
             or hostname.endswith(".youtube.com")
@@ -80,14 +76,13 @@ def normalize_channel(value: str) -> str:
 
 
 def iso_date(s: Optional[str]) -> Optional[str]:
-    """Convert yt-dlp's YYYYMMDD to YYYY-MM-DD; None/malformed -> None."""
     if not s or not isinstance(s, str) or len(s) != 8 or not s.isdigit():
         return None
     return f"{s[0:4]}-{s[4:6]}-{s[6:8]}"
 
 
 async def run_ytdlp_json(args: list[str]) -> dict:
-    from services.metadata import extract_error, run_lookup, LookupTimeout  # lazy: metadata imports the DB layer
+    from services.metadata import extract_error, run_lookup, LookupTimeout
 
     try:
         returncode, stdout, stderr = await run_lookup(args)
@@ -106,9 +101,8 @@ async def enrich(
     ytdlp_path: str,
     cookie_args: list[str],
     *,
-    concurrency: int = 1,  # a swapless 4 GB VM; yt-dlp+quickjs per video is heavy
+    concurrency: int = 1,
 ) -> list[dict]:
-    """Fill in upload_date/duration/uploader/title from full metadata, per entry."""
     sem = asyncio.Semaphore(concurrency)
 
     async def _fill(entry: dict) -> None:
@@ -189,7 +183,6 @@ async def search(
 
 
 def _finalize(entries: list[dict], *, sort_newest: bool) -> list[dict]:
-    """Convert upload_date to YYYY-MM-DD, then optionally sort newest first (None last)."""
     for e in entries:
         e["upload_date"] = iso_date(e.get("upload_date"))
     if sort_newest:

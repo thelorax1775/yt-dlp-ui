@@ -1,16 +1,7 @@
-"""Opening a database file written by an older version of the app.
-
-``create_all`` never adds a column to a table that already exists, so every
-settings column introduced after the first release has to be added by
-``_migrate_settings_columns``. Each test writes a database with an old
-``settings`` table by hand, then starts the app on it.
-"""
-
 import sqlite3
 
 import pytest
 
-# The settings table as the first release created it.
 SCHEMA_V1 = """
 CREATE TABLE settings (
     id INTEGER NOT NULL,
@@ -23,7 +14,6 @@ CREATE TABLE settings (
 )
 """
 
-# After cookie support, before the audio folder: what main created until now.
 SCHEMA_BEFORE_AUDIO_FOLDER = """
 CREATE TABLE settings (
     id INTEGER NOT NULL,
@@ -46,8 +36,6 @@ def columns(db_path) -> set[str]:
 
 @pytest.fixture
 def old_database(backend):
-    """Write an old-schema database where the app will look for its own."""
-
     def create(schema: str):
         assert not backend.db_path.exists()
         with sqlite3.connect(backend.db_path) as conn:
@@ -69,18 +57,16 @@ def test_app_starts_on_an_old_database_and_reads_settings(old_database, request,
     db_path = old_database(schema)
     assert "audio_download_folder" not in columns(db_path)
 
-    client = request.getfixturevalue("client")  # starts the app on that file
+    client = request.getfixturevalue("client")
     response = client.get("/api/settings")
 
     assert response.status_code == 200, response.text
     settings = response.json()
-    # Nothing the user had configured is lost...
     assert settings["download_folder"] == "/mnt/old-media"
     assert settings["audio_format"] == "opus"
     assert settings["concurrent_downloads"] == 3
     assert settings["ytdlp_path"] == "/opt/yt-dlp"
     assert settings["ffmpeg_path"] == "/opt/ffmpeg"
-    # ...and the new setting starts out unset.
     assert settings["audio_download_folder"] is None
     assert {"audio_download_folder", "cookies_content", "cookies_file_path"} <= columns(db_path)
 
@@ -120,7 +106,6 @@ def test_old_database_downloads_still_go_to_the_download_folder(
 
 
 def test_migration_is_safe_to_run_again(old_database, backend):
-    """Every start runs the migration; the second run must change nothing."""
     import asyncio
 
     db_path = old_database(SCHEMA_BEFORE_AUDIO_FOLDER)

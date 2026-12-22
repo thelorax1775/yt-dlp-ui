@@ -24,7 +24,6 @@ function useNavItems() {
   }));
 }
 
-/** Vertical sidebar — shown on md+ screens. */
 export function Sidebar() {
   const items = useNavItems();
 
@@ -60,7 +59,6 @@ export function Sidebar() {
   );
 }
 
-/** Top bar with horizontal nav — shown on small screens only. */
 export function MobileNav() {
   const items = useNavItems();
 
