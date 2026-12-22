@@ -57,7 +57,6 @@ def _write_credentials(share: ShareModel) -> str:
                 fh.write(f"domain={share.domain}\n")
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except OSError:
-        # Never leave a half-written credentials file behind.
         try:
             os.remove(path)
         except OSError:
@@ -76,7 +75,7 @@ def _check_share(share: ShareModel) -> None:
 
 
 class MountFolderError(OSError):
-    """Raised when the mount folder cannot be created."""
+    pass
 
 
 def _build_mount_args(share: ShareModel) -> list[str]:

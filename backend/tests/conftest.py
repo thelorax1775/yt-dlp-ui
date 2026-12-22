@@ -169,11 +169,6 @@ def client(backend):
 
 @pytest.fixture
 def non_raising_client(backend):
-    """HTTP client that turns unhandled server exceptions into 500 responses.
-
-    Used by tests that must observe the HTTP status of a failing endpoint
-    instead of the exception escaping through Starlette's test transport.
-    """
     from fastapi.testclient import TestClient
 
     with TestClient(backend.app, raise_server_exceptions=False) as test_client:

@@ -125,7 +125,6 @@ class SettingsUpdate(BaseModel):
     @field_validator("audio_format")
     @classmethod
     def validate_audio_format(cls, v: Optional[str]) -> Optional[str]:
-        # None means "not sent"; an omitted field keeps the stored value.
         if v is None:
             return v
         value = v.strip().lower()

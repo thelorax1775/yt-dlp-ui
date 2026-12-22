@@ -1,9 +1,3 @@
-"""STANDARD Part B update contract: status, apply, backup, health, rollback, history.
-
-No docker, no network, no real command: GitHub is an httpx mock transport, the
-commands are a fake subprocess and the health probe is a fake.
-"""
-
 import asyncio
 import base64
 import hashlib
@@ -67,8 +61,6 @@ def github(monkeypatch, newer=True, version=NEW_VERSION):
 
 
 class Runner:
-    """Fake subprocess. Remembers the last checkout; a swap 'migrates' the data."""
-
     def __init__(self, data_dir, fail_on=None):
         self.calls, self.data_dir, self.fail_on = [], data_dir, fail_on
         self.checked_out = None
@@ -141,9 +133,6 @@ def snapshot(path):
     return out
 
 
-# ---- B1 ----
-
-
 def test_status_is_valid_b1_json(client, env, monkeypatch):
     github(monkeypatch)
     r = client.get("/api/update/status?refresh=1", headers=AUTH)
@@ -178,9 +167,6 @@ def test_status_reports_check_error(client, env, monkeypatch):
     assert s["latest_version"] is None and s["update_available"] is False and s["check_error"]
 
 
-# ---- auth ----
-
-
 @pytest.mark.parametrize(
     "method,path",
     [("get", "/api/update/status"), ("get", "/api/update/history"), ("post", "/api/update/apply")],
@@ -202,7 +188,7 @@ def test_both_token_styles_and_a_token_file_work(client, env, monkeypatch, tmp_p
     assert client.get("/api/update/status", headers={"Authorization": f"Bearer {ADMIN}"}).status_code == 200
     monkeypatch.delenv("UPDATE_TOKEN")
     monkeypatch.delenv("UPDATE_ADMIN_TOKEN")
-    assert client.get("/api/update/status", headers=AUTH).status_code == 401  # no token configured at all
+    assert client.get("/api/update/status", headers=AUTH).status_code == 401
     f = tmp_path / "tok"
     f.write_text("from-file-789\n")
     monkeypatch.setenv("UPDATE_TOKEN_FILE", str(f))
@@ -211,9 +197,6 @@ def test_both_token_styles_and_a_token_file_work(client, env, monkeypatch, tmp_p
 
 def test_legacy_job_endpoint_still_shows_the_job(client, env):
     assert client.get("/api/update/job").json() == {"job": None}
-
-
-# ---- B2 ----
 
 
 def test_skip_backup_is_rejected(client, env, monkeypatch):
@@ -290,9 +273,6 @@ def test_second_apply_while_one_runs_is_409(client, env, monkeypatch):
     assert wait_idle(client)["last_result"]["outcome"] == "ok"
 
 
-# ---- B3/B4/B5/B6/B7 ----
-
-
 def test_successful_update_backs_up_first_then_swaps(client, env, monkeypatch):
     github(monkeypatch)
     runner = Runner(env.data_dir)
@@ -306,7 +286,6 @@ def test_successful_update_backs_up_first_then_swaps(client, env, monkeypatch):
     assert len(tars) == 1 and r.json()["id"] in tars[0].name
     steps = [e["step"] for e in client.get("/api/update/history", headers=AUTH).json()["entries"]]
     assert steps.index("backup") < steps.index("swap") < steps.index("health") and steps[-1] == "finish"
-    # the backup holds the data as it was BEFORE the swap
     with tarfile.open(tars[0]) as t:
         assert t.extractfile("data/notes.txt").read() == b"original"
 
@@ -354,7 +333,7 @@ def test_health_failure_rolls_back_code_and_restores_data(client, env, monkeypat
     s = wait_idle(client)
     assert s["last_result"]["outcome"] == "rolled_back" and s["state"] == "idle"
     assert runner.checked_out == OLD
-    assert (env.data_dir / "notes.txt").read_text() == "original"  # data came back from the tar
+    assert (env.data_dir / "notes.txt").read_text() == "original"
     entries = client.get("/api/update/history", headers=AUTH).json()["entries"]
     assert [e["outcome"] for e in entries if e["step"] == "health"] == ["failed"]
     assert any(e["step"] == "rollback" and e["outcome"] == "ok" for e in entries)
@@ -362,7 +341,6 @@ def test_health_failure_rolls_back_code_and_restores_data(client, env, monkeypat
 
 def test_build_failure_keeps_data_and_ends_rolled_back(client, env, monkeypatch):
     github(monkeypatch)
-    # the new build's npm fails; rebuilding the old one afterwards works
     runner = Runner(env.data_dir, fail_on=lambda text, r: "npm" in text and r.checked_out == NEW)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
     fake_health(monkeypatch, runner)
@@ -378,7 +356,6 @@ def test_failed_rollback_leaves_state_failed_and_is_not_retried(client, env, mon
     fake_health(monkeypatch, runner, new_healthy=False)
     from services import update_contract as c
 
-    # healthy at preflight only
     calls = {"n": 0}
 
     async def once():
@@ -412,14 +389,10 @@ def test_history_lines_are_json_and_never_contain_a_token(client, env, monkeypat
     assert limited == lines[-2:]
 
 
-# ---- the backup module ----
-
-
 def test_backup_is_created_verified_checksummed_and_pruned_to_three(backend, monkeypatch):
     from services import update_backup as b
 
     monkeypatch.setenv("UPDATE_BACKUP_DIR", str(backend.tmp_path / "bk"))
-    # a real SQLite file in the data folder, copied consistently
     conn = sqlite3.connect(backend.data_dir / "app.sqlite")
     conn.execute("create table t(x)")
     conn.execute("insert into t values (42)")
@@ -441,7 +414,6 @@ def test_backup_is_created_verified_checksummed_and_pruned_to_three(backend, mon
     left = sorted(p.name for p in (backend.tmp_path / "bk").glob("*.tar.gz"))
     assert left == [f"yt-dlp-ui-1.0-u_{i}.tar.gz" for i in (2, 3, 4)]
     assert not (backend.tmp_path / "bk" / "yt-dlp-ui-1.0-u_0.tar.gz.sha256").exists()
-    # corrupt archive fails verification
     with open(made[4]["path"], "ab") as fh:
         fh.write(b"junk")
     with pytest.raises(b.BackupError):
@@ -460,9 +432,7 @@ def test_restore_puts_the_data_back_and_refuses_path_escape(backend, monkeypatch
     (backend.data_dir / "update-history.jsonl").write_text("line\nmore\n")
     b.restore_backup(made["path"])
     assert (backend.data_dir / "notes.txt").read_text() == "original"
-    # the update's own history is never rewound by a restore
     assert (backend.data_dir / "update-history.jsonl").read_text() == "line\nmore\n"
-    # a tampered archive that points outside the data folder is refused
     evil = backend.tmp_path / "evil.tar.gz"
     import io
 
@@ -476,22 +446,19 @@ def test_restore_puts_the_data_back_and_refuses_path_escape(backend, monkeypatch
     assert not (backend.tmp_path / "escape.txt").exists()
 
 
-# ---- the swap replaces the process: the new one finishes the job ----
-
-
 def test_resume_after_restart_finishes_a_swapped_update(env, monkeypatch):
     from services import update_contract as c
 
     github(monkeypatch)
     runner = Runner(env.data_dir)
     runner.checked_out = NEW
-    monkeypatch.setenv("APP_VERSION", NEW)  # the new build is what runs now
+    monkeypatch.setenv("APP_VERSION", NEW)
     fake_health(monkeypatch, runner)
     ctx = {"id": "u_20991231_1", "from": "2026.12.11", "to": NEW_VERSION, "from_sha": OLD, "to_sha": NEW,
            "dry_run": False, "backup": None, "phase": "swapped"}
     c._load()["current"] = ctx
     c._save()
-    c._state = None  # a fresh process reads the saved file
+    c._state = None
 
     async def go():
         c.resume()
@@ -515,25 +482,21 @@ def test_resume_marks_an_interrupted_early_phase_failed(env):
     assert c._load()["last_result"]["outcome"] == "failed" and c._load()["state"] == "idle"
 
 
-# ---- review round 2: never judge the new build from the old process ----
-
-
 def test_docker_swap_is_not_verified_by_the_old_process(client, env, monkeypatch):
-    """Same VERSION, `up -d` returns at once, the old container still answers: not 'ok'."""
     from services.version import read_version
 
     monkeypatch.setenv("UPDATE_MODE", "docker")
     monkeypatch.setenv("UPDATE_HEALTH_GRACE_SECONDS", "10")
-    github(monkeypatch, version=read_version())  # no VERSION bump on the new commit
+    github(monkeypatch, version=read_version())
     runner = Runner(env.data_dir)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", runner)
-    fake_health(monkeypatch, runner)  # old process keeps answering healthy
+    fake_health(monkeypatch, runner)
     client.post("/api/update/apply", headers=AUTH, json={})
     s = wait_idle(client)
     assert s["last_result"]["outcome"] != "ok"
     assert s["last_result"]["outcome"] == "failed" and s["state"] == "idle"
-    assert runner.checked_out == OLD  # checkout put back
-    assert list((env.tmp_path / "backups").glob("*.tar.gz"))  # backup not pruned/removed
+    assert runner.checked_out == OLD
+    assert list((env.tmp_path / "backups").glob("*.tar.gz"))
 
 
 def test_resume_on_the_wrong_build_is_not_ok(env, monkeypatch):
@@ -542,7 +505,6 @@ def test_resume_on_the_wrong_build_is_not_ok(env, monkeypatch):
     github(monkeypatch)
     runner = Runner(env.data_dir)
     fake_health(monkeypatch, runner)
-    # APP_VERSION is still OLD: the swap did not put the target build in place
     ctx = {"id": "u_20991231_3", "from": "x", "to": "y", "from_sha": OLD, "to_sha": NEW,
            "dry_run": False, "backup": "/b/x.tar.gz", "phase": "swapped", "phase_at": time.time()}
     c._load()["current"] = ctx
@@ -554,7 +516,6 @@ def test_resume_on_the_wrong_build_is_not_ok(env, monkeypatch):
 
 
 def test_swapped_job_nobody_finishes_times_out_to_failed(client, env, monkeypatch):
-    """The new build never starts: status must not say 'updating' forever."""
     from services import update_contract as c
 
     github(monkeypatch)
@@ -564,7 +525,7 @@ def test_swapped_job_nobody_finishes_times_out_to_failed(client, env, monkeypatc
     c._load()["state"] = "updating"
     c._save()
     s = client.get("/api/update/status", headers=AUTH).json()
-    assert s["state"] == "updating"  # still inside the window
+    assert s["state"] == "updating"
     ctx["phase_at"] = time.time() - c.stale_after() - 1
     s = client.get("/api/update/status", headers=AUTH).json()
     assert s["state"] == "idle" and s["last_result"]["outcome"] == "failed"
@@ -574,7 +535,6 @@ def test_swapped_job_nobody_finishes_times_out_to_failed(client, env, monkeypatc
 
 def test_failed_rollback_after_build_failure_is_rollback_failed(client, env, monkeypatch):
     github(monkeypatch)
-    # the new build fails, and so does putting the old one back
     runner = Runner(
         env.data_dir,
         fail_on=lambda text, r: ("npm" in text and r.checked_out == NEW) or ("detach " + OLD) in text,

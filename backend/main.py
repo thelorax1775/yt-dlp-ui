@@ -68,6 +68,4 @@ app.include_router(update.router, prefix="/api", tags=["update"])
 
 @app.get("/api/health")
 async def health():
-    # The version comes from the VERSION file (see services/version.py); if
-    # that file is missing the answer is "unknown", never a guess.
     return {"status": "ok", "version": read_version()}

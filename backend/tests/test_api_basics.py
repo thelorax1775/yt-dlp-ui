@@ -14,7 +14,6 @@ def test_health(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    # The version is read from the VERSION file, not hard-coded here.
     version_file = Path(__file__).resolve().parents[2] / "VERSION"
     try:
         expected = version_file.read_text(encoding="utf-8").strip()

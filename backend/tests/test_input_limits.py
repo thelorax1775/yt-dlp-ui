@@ -1,5 +1,3 @@
-"""Input size limits and audio format validation for the public API."""
-
 URL_PREFIX = "http://a/"
 
 
