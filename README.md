@@ -157,8 +157,11 @@ nginx.conf         # example reverse proxy
 | POST   | `/api/shares/{id}/mount` | Mount a share                     |
 | POST   | `/api/shares/{id}/unmount` | Unmount a share                 |
 | GET    | `/api/update/check`      | Installed vs newest GitHub version |
-| GET    | `/api/update/status`     | Last update job and its log        |
+| GET    | `/api/update/job`        | Last update job and its log (used by Settings → Updates) |
 | POST   | `/api/update`            | Start the update (needs `X-Admin-Token`) |
+| GET    | `/api/update/status`     | Update contract status (B1), needs a token |
+| POST   | `/api/update/apply`      | Update contract apply (B2), needs a token |
+| GET    | `/api/update/history`    | Update history lines (B7), needs a token |
 | GET    | `/api/files?path=`       | List a folder in the download dir |
 | DELETE | `/api/files?path=`       | Delete a file or folder           |
 | POST   | `/api/files/rename`      | Rename a file or folder           |
@@ -268,7 +271,7 @@ which accepts any subset of these fields):
 | ------- | ------- | ------- |
 | `download_folder` | `/downloads` | Where downloads are saved, and the folder the Files page manages. Checked, see [Security](#security). |
 | `audio_download_folder` | unset | Separate folder for audio-only downloads (format "best audio"), e.g. a mounted music share. Unset or empty: audio goes to `download_folder` like everything else. Sending `""` clears it. The folder is created on first use. Checked like `download_folder`. |
-| `audio_format` | `mp3` | Format audio-only downloads are converted to. |
+| `audio_format` | `mp3` | Format audio-only downloads are converted to. One of `mp3`, `m4a`, `opus`, `flac`, `wav`, `aac`, `vorbis`, `best` (case-insensitive, stored lowercase). |
 | `concurrent_downloads` | `2` | Parallel downloads, 1–10 (applies after a backend restart). |
 | `ytdlp_path` | `yt-dlp` | yt-dlp program: `yt-dlp`, or an absolute path to an executable whose name starts with `yt-dlp`. |
 | `ffmpeg_path` | `ffmpeg` | ffmpeg location, passed to yt-dlp as `--ffmpeg-location` when changed. |
@@ -357,9 +360,27 @@ Open **http://localhost:3000** and paste a URL.
 
 ## Running the checks
 
+One command runs everything:
+
+```bash
+./check.sh
+```
+
+It exits `0` when the checkout is healthy and `1` when a check fails. It runs
+the same steps as CI — backend `pytest -q`, then frontend `npm ci`, `lint`,
+`typecheck`, `test:unit`, `build` and `test:smoke` — but **not** the Docker
+image job, which needs Docker. `./check.sh backend` and `./check.sh frontend`
+run only one half.
+
+The script needs no secrets and never contacts the running instance. The first
+run installs the dependencies (pip, npm) and therefore needs internet access;
+after that the checks run offline. It reuses `backend/.venv` or
+`backend/venv` when one is there and creates `backend/.venv` otherwise. Node 22
+is required for the frontend half.
+
 GitHub Actions (`.github/workflows/ci.yml`) runs three jobs on every pull
 request and on every push to `main`: `backend`, `frontend` and
-`frontend-image`. Run the same checks locally before pushing.
+`frontend-image`. Run `./check.sh` locally before pushing.
 
 **Backend** (Python 3.12, pytest):
 
@@ -392,6 +413,24 @@ and that `/_next/image` answers 404 without the server opening any outbound
 connection. CI also builds the frontend Docker image (`frontend-image` job)
 and checks that it runs on Node 22 as the unprivileged `node` user.
 
+### Version
+
+The `VERSION` file at the repository root is the single source of the app
+version (`YYYY.MM.DD`). The backend serves it as the `version` field of
+`GET /api/health` — through the frontend proxy on port 3000 when it is
+deployed, or directly on the backend port otherwise:
+
+```bash
+curl http://localhost:3000/api/health   # via the frontend proxy
+# {"status":"ok","version":"2026.12.11"}
+```
+
+When the file is missing the answer is `"unknown"`, never a guess. The Docker
+image ships a copy of the file (`backend/VERSION`, the build context is
+`./backend`); a test fails when that copy drifts from the root file. Bump the
+version by editing the root `VERSION` file and copying it to
+`backend/VERSION`.
+
 ## Updating
 
 **Settings → Updates** shows the installed version (the commit it was built
@@ -402,6 +441,12 @@ or when updating is not enabled on the install. **Update** asks for the admin
 token, then runs as a background job; the card polls its log and the app
 restarts when the new version is ready.
 
+> This section describes the in-app updater, which is **off on the live
+> instance**. See [Where it is deployed](#where-it-is-deployed) and
+> [Updating the deployed instance](#updating-the-deployed-instance) for how
+> the running stack is actually updated, and back up the `data/` directory
+> first either way.
+
 The version check is cached for 10 minutes to avoid exhausting GitHub's
 unauthenticated rate limit.
 
@@ -410,7 +455,7 @@ changes; check out the exact commit GitHub reported (nothing from the request
 chooses the version); build (`docker compose build`, or `pip install` + `npm ci`
 + `npm run build`); only then restart. If any step fails, the checkout goes back
 to the old commit and the old version keeps running. The database, `data/`,
-downloads and settings are never touched. On systemd the build runs in place (the live `backend/venv` and `frontend/.next`), so a failed build can leave them partly updated; rerun the manual fallback below to repair.
+downloads and settings are not modified by the update itself (the contract apply above also backs `data/` up first). On systemd the build runs in place (the live `backend/venv` and `frontend/.next`), so a failed build can leave them partly updated; rerun the manual fallback below to repair.
 
 Enable it with environment variables on the backend:
 
@@ -439,7 +484,107 @@ Enable it with environment variables on the backend:
 - **systemd:** set `UPDATE_MODE=systemd` and the variables above in
   `ytdlp-backend.service`, and allow the service user to run
   `systemctl restart ytdlp-backend ytdlp-frontend` (a polkit rule: the updater runs `systemctl` without `sudo`, so a sudoers rule does not help; the units are named as in [Deployment](#option-b--bare-metal-systemd--nginx)).
+  The rollback verifier also needs the service user to start transient units
+  (`systemd-run`, units named `ytdlp-update-verifier-*`), which is the polkit action
+  `org.freedesktop.systemd1.manage-units` as well. Without it the verifier does not
+  start (see "Remaining limit" below). Example `/etc/polkit-1/rules.d/50-ytdlp-update.rules`
+  (replace `ytdlp` with the service user):
+
+  ```js
+  polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "ytdlp") {
+      var unit = action.lookup("unit") || "";
+      if (/^ytdlp-(backend|frontend)\.service$/.test(unit) ||
+          /^ytdlp-update-verifier-.*\.service$/.test(unit)) {
+        return polkit.Result.YES;
+      }
+    }
+  });
+  ```
   Run the update commands as the user that owns the checkout.
+
+### Update contract (for the homelab update engine)
+
+The backend also speaks the homelab update contract (v1, method `git-build`),
+so a tool can check and apply updates without the UI. All three endpoints need
+`Authorization: Bearer <token>` (the `X-Admin-Token` header of the UI works
+too); a missing or wrong token answers `401` with
+`{"error":"unauthorized","message":"..."}`. Errors always use the
+`{"error": code, "message": text}` shape.
+
+| Endpoint | What it does |
+| -------- | ------------ |
+| `GET /api/update/status[?refresh=1]` | `contract`, `name` (`yt-dlp-ui`), `current_version` (the `VERSION` file), `latest_version` (the `VERSION` file at the newest GitHub commit), `update_available`, `method` (`git-build`), `state` (`idle`/`updating`/`rolling_back`/`failed`), `can_apply` (false with a `manual_reason` while `UPDATE_MODE` is unset), `backup` (`kind: tar`, `location`, `last_ok`), `health_url` (`/api/health`), `last_result`. Never changes anything. |
+| `POST /api/update/apply` | Body (all optional): `{"dry_run": false, "target_version": null, "skip_backup": false}`. `202` with `{"id","state","dry_run"}` and `Location: /api/update/status`; runs in the background, poll status until `state` is `idle` (or `failed`) and read `last_result`. `409` when an update is running or `can_apply` is false, `412` when nothing newer exists, `400` for `skip_backup` (never allowed) or a `target_version` other than the newest. |
+| `GET /api/update/history?limit=50` | The latest history lines. |
+
+`dry_run: true` fetches the target commit, checks free disk space and that the
+backup folder is writable, changes nothing and ends `dry_run_ok` (or
+`dry_run_failed`) with the steps it would run in `last_result.plan`.
+
+A real apply: preflight (disk space; the app must be healthy now), **backup**,
+build the new version, swap, then probe `/api/health` (3 successes 5 s apart
+within the grace window, and the reported version must be the target). If the
+health check fails the updater restores the data from the backup, checks out
+the previous commit, rebuilds and restarts, and ends `rolled_back`. A failed
+backup ends `backup_failed` and nothing is touched. A failed rollback ends
+`rollback_failed` with state `failed` and is not retried; restart the backend
+after fixing it by hand. Because the swap replaces the backend process, the new
+process finishes the health check on startup (the phase is saved in
+`update-state.json` in the data folder).
+
+**A build that never starts is rolled back too.** Just before the swap the
+updater starts a verifier that outlives it and needs none of the new code:
+`backend/scripts/update_verifier.py` (standard library only), copied from the
+OLD checkout into the data folder together with a spec file (no secret in
+either; tokens pass by variable name). In systemd mode it runs as a transient
+unit (`systemd-run`, named `ytdlp-update-verifier-<id>`, as the service user);
+in docker mode as a detached helper container made from the old image
+(`--volumes-from` the backend, same network). It waits for the swap, then does
+the same probe as the app (3 successes 5 s apart within
+`UPDATE_HEALTH_GRACE_SECONDS`, and the reported version, plus in docker mode the
+container's `APP_VERSION`, must be the target). If the new build never gets
+healthy it restores the data from the tar backup, checks out the old commit,
+rebuilds, restarts, probes again and records `rolled_back` (or
+`rollback_failed`) in `update-state.json` and `update-history.jsonl`. When the
+new build does start, whichever of the two gets there first wins. Both claim the same
+`update-rollback-<id>.lock` (created exclusively) and re-read `update-state.json`
+before rolling back or finishing; the other one stands down and touches nothing. If the old build never stopped (the swap
+did not take) the verifier stands down. Docker mode needs the backend container
+name (`UPDATE_BACKEND_CONTAINER`, default `ytdlp-backend`) and reaches it at
+`http://backend:8000` (override with `UPDATE_VERIFIER_HEALTH_URL`).
+
+**Remaining limit: when the verifier is off.** If the verifier itself cannot be started (the history shows
+`verifier failed`, and `GET /api/update/status` shows `verifier: {"on": false}` while an update is in progress; the usual cause in systemd mode is the missing polkit rule above) a build that never starts is not rolled back: after about
+`2 x UPDATE_HEALTH_GRACE_SECONDS + 60` s the status ends `failed` with the steps
+to restore by hand and the backup path, as it does when the verifier dies
+too (a rollback in progress gets one more hour before that). The same happens
+for a backend that restarts on a build other than the target. In docker mode the
+old container never judges the new build: if it is still alive after the grace
+window the swap did not happen, and it ends `failed` with the checkout put
+back. A rollback that itself fails ends `rollback_failed`. This path has been
+tested with fakes only, not against a real docker or systemd swap.
+
+**Backup location.** Before every swap the data folder (the folder of
+`DATABASE_PATH`: SQLite database, cookies, settings) is written to
+`yt-dlp-ui-<from-version>-<update id>.tar.gz` in `UPDATE_BACKUP_DIR`, next to
+a `.sha256` checksum and a `.json` manifest. The archive is checked (size,
+checksum, readable) before anything is stopped, and the newest 3 are kept.
+With `docker-compose.update.yml` the folder is `/backups` in the container,
+mounted from `UPDATE_BACKUP_HOST_DIR` (default `./update-backups`; point it
+outside `./data`). Downloads are not part of the backup. Restore by hand with
+`tar -xzf <file> -C <data folder> --strip-components=1 data`.
+
+History is appended as JSON lines to `update-history.jsonl` in the data folder
+(`id, ts, step, outcome, from, to, dry_run, detail`); tokens are never written.
+
+| Variable | Purpose |
+| -------- | ------- |
+| `UPDATE_TOKEN` / `UPDATE_TOKEN_FILE` | Bearer token for the contract endpoints (the file is read on each request). `UPDATE_ADMIN_TOKEN` is accepted as well. |
+| `UPDATE_BACKUP_DIR` | Backup folder (default `<data folder>/update-backups`). |
+| `UPDATE_HEALTH_URL` | URL probed after the swap (default `http://127.0.0.1:8000/api/health`). |
+| `UPDATE_HEALTH_GRACE_SECONDS` | Health grace window, 5 to 600 (default 120). |
+| `UPDATE_MIN_FREE_MB` | Free disk space kept beyond the backup size (default 500). |
 
 **Manual fallback** (always works): `git pull`, then
 `docker compose up -d --build` (Docker; if you enabled the updater, repeat the
@@ -490,6 +635,129 @@ To run natively instead:
 > **Tip (all platforms):** if a download fails immediately, it's almost always
 > because `yt-dlp` or `ffmpeg` can't be found. Verify them in **Settings** or run
 > `yt-dlp --version` / `ffmpeg -version` in the same shell that starts the backend.
+
+---
+
+## Where it is deployed
+
+The instance in daily use is a **Proxmox VM 103** (node `pve-1`, VM name
+`docker`, 2 cores / 8 GB), reachable on the LAN at **`192.168.10.144`**:
+
+| What | Where |
+| ---- | ----- |
+| Checkout | `/opt/stacks/ytdlp` (a git clone, deployed from `main`) |
+| Stack | Docker Compose: `ytdlp-backend` + `ytdlp-frontend` |
+| Web UI | `http://192.168.10.144:3000` |
+| API health | `http://192.168.10.144:3000/api/health` → `{"status":"ok","version":"..."}` |
+| Data | `/opt/stacks/ytdlp/data` — the SQLite database and `cookies.txt` |
+| Downloads | `/opt/stacks/ytdlp/downloads` (the `DOWNLOAD_DIR` bind mount) |
+
+The instance runs the **Docker Compose** option below. It is used daily, so
+treat it as production: nothing in this repository's tooling deploys to it by
+itself, and no check in `./check.sh` talks to it.
+
+### The live updater is off
+
+**Settings → Updates** is visible, but the update button is **disabled on the
+live instance**: `UPDATE_ADMIN_TOKEN` and `UPDATE_MODE` are not set, so
+`POST /api/update` answers `403` and `/api/update/check` reports
+`"update_enabled": false`. The card only shows whether a newer commit exists
+on GitHub. Updating the live instance is therefore a manual
+`git pull --ff-only origin main` + `docker compose up -d --build` (below).
+Enabling the in-app updater means
+mounting the Docker socket into the backend, which is root-equivalent on the
+host — that is a deliberate choice, not a default.
+
+---
+
+## Updating the deployed instance
+
+The live stack is a plain git checkout plus Docker Compose. To update it:
+
+```bash
+cd /opt/stacks/ytdlp
+
+# 1. Back up the data first (see "Backup and restore" below). Do not skip it.
+# 2. Pull the new code.
+#    The checkout on this host sits on a detached HEAD (it was deployed from a
+#    commit), so a plain `git pull --ff-only` fails with "You are not currently
+#    on a branch". Always name the branch to pull.
+git pull --ff-only origin main
+
+# 3. Rebuild and restart both containers.
+docker compose up -d --build
+
+# 4. Check that the app came back healthy.
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Step 4 must answer `{"status":"ok","version":"..."}` with the version you
+expect from the `VERSION` file. If the build or the health check fails, roll
+back to the previous commit and rebuild:
+
+```bash
+cd /opt/stacks/ytdlp
+git log --oneline -3                  # find the commit that was running
+git checkout <old-commit>
+docker compose up -d --build
+```
+
+The in-app **Update** button is the same thing with the steps done for you
+(fetch, build, restart, roll back the checkout on failure) — but it is off
+live, see [The live updater is off](#the-live-updater-is-off). It never
+touches the data directory, so it is not a backup.
+
+### Backup and restore
+
+Everything that matters lives in the **`data/`** directory:
+
+| File | What is inside |
+| ---- | -------------- |
+| `data/ytdlp_ui.db` | the SQLite database: settings, mounted shares, history, queued and finished jobs |
+| `data/cookies.txt` | the cookies exported for age-gated / sign-in videos (file mode `0600`) |
+
+The database is not just state — its `settings` table stores the pasted
+cookie text and its `shares` table stores SMB user names and passwords, so an
+archive of it is as sensitive as the cookies file. The downloaded media lives
+in `downloads/` and is not part of the backup.
+
+**Back up** (run on the host, as root):
+
+```bash
+cd /opt/stacks/ytdlp
+# Stop the backend so the database is not written while it is copied.
+docker compose stop backend
+# /opt/backups does not exist on the live host, so create it first: tar
+# fails with "Cannot open: No such file or directory" otherwise.
+mkdir -p /opt/backups
+tar czf /opt/backups/ytdlp-data-$(date +%F).tar.gz data
+docker compose start backend
+```
+
+Keep the archive outside the checkout (it contains session cookies — treat it
+as a secret) and check it is not empty:
+
+```bash
+ls -l /opt/backups/ytdlp-data-*.tar.gz
+tar tzf /opt/backups/ytdlp-data-2026-12-11.tar.gz
+```
+
+**Restore** (run on the host, as root):
+
+```bash
+cd /opt/stacks/ytdlp
+docker compose stop backend
+# Move the current data aside first, so a bad restore is not the last copy.
+mv data "data.broken.$(date +%s)"
+tar xzf /opt/backups/ytdlp-data-2026-12-11.tar.gz
+docker compose start backend
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+Restoring replaces the database and the cookies with the backed-up ones; the
+history and the settings come back as they were at backup time. After a
+restore the backend is reachable again within a few seconds and the jobs that
+were queued at backup time are shown as interrupted.
 
 ---
 

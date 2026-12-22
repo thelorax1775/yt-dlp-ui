@@ -27,6 +27,12 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY . .
 
+# The app version shown by GET /api/health (STANDARD A5). The single source of
+# truth is VERSION at the repository root; this build context is ./backend, so
+# the sibling copy backend/VERSION is the file that is shipped here. Keep the
+# two identical (a test in tests/test_health_version.py fails when they drift).
+COPY VERSION /app/VERSION
+
 # Default download location inside the container (mount a volume here)
 RUN mkdir -p /downloads
 
